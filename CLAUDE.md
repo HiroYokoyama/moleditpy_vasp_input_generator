@@ -72,7 +72,8 @@ this plugin's own code. The shared modules are covered in their own repository.
 The shared repository uses one version for all modules, starting at `1.0.0`,
 with tags such as `v1.0.0`. Advance the submodule to a verified release commit;
 do not create module-specific tags or change materialized version declarations.
-For shared fixes, bump this plugin's minor version, run the plugin suite,
+When the pin advances, bump this plugin's version: a patch bump for a pin-only
+update, a minor bump when the update adds a feature to this plugin. Run the plugin suite,
 commit with an attribution trailer (see "Commit attribution"), push main and
 wait for CI before pushing this plugin's `v<version>` tag. Shared tests remain in the canonical repository.
 
