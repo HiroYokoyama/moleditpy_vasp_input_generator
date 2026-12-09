@@ -73,8 +73,16 @@ The shared repository uses one version for all modules, starting at `1.0.0`,
 with tags such as `v1.0.0`. Advance the submodule to a verified release commit;
 do not create module-specific tags or change materialized version declarations.
 For shared fixes, bump this plugin's minor version, run the plugin suite,
-commit with `Assisted-by: GPT-6 Sol`, push main and wait for CI before pushing
-this plugin's `v<version>` tag. Shared tests remain in the canonical repository.
+commit with an attribution trailer (see "Commit attribution"), push main and
+wait for CI before pushing this plugin's `v<version>` tag. Shared tests remain in the canonical repository.
+
+## Commit attribution
+
+End every commit message with an `Assisted-by:` or `Co-Authored-By:` trailer
+that names the model which did the work, with its version, for example
+`Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` or
+`Assisted-by: <model name and version>`. Name the model actually in use: never
+copy a model name from an earlier commit or from an example.
 
 ## Copied maintenance scripts
 
