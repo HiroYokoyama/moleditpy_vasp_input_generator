@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, kpath, writer
+from . import cluster_link, kpath, workflow, writer
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
 
@@ -93,6 +93,7 @@ class VaspInputDialog(QDialog):
         self.tabs.addTab(_scrolled(self._build_calculation_tab()), "Calculation")
         self.tabs.addTab(_scrolled(self._build_corrections_tab()), "Corrections")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
+        self.tabs.addTab(_scrolled(self._build_workflow_tab()), "Workflow")
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -406,6 +407,60 @@ class VaspInputDialog(QDialog):
         self.ldau_edit.textChanged.connect(self.update_preview)
         return tab
 
+    def _build_workflow_tab(self) -> QWidget:
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        box = QGroupBox("Multi-step workflow (one run script)")
+        form = QFormLayout(box)
+        self.wf_optimize_combo = QComboBox()
+        self.wf_optimize_combo.addItems(workflow.OPTIMIZE_CHOICES)
+        form.addRow("Relax first:", self.wf_optimize_combo)
+        self.wf_bands_check = QCheckBox("Band structure along the high-symmetry path")
+        form.addRow("After the SCF:", self.wf_bands_check)
+        self.wf_dos_check = QCheckBox("Density of states (tetrahedron)")
+        form.addRow("", self.wf_dos_check)
+        self.wf_dos_factor_spin = QSpinBox()
+        self.wf_dos_factor_spin.setRange(1, 8)
+        self.wf_dos_factor_spin.setPrefix("x")
+        self.wf_dos_factor_spin.setToolTip("The DOS mesh is the SCF mesh times this (c stays 1 for a slab).")
+        form.addRow("DOS mesh:", self.wf_dos_factor_spin)
+        outer.addWidget(box)
+
+        run_box = QGroupBox("Run script")
+        run_form = QFormLayout(run_box)
+        self.wf_np_spin = QSpinBox()
+        self.wf_np_spin.setRange(1, 100000)
+        self.wf_np_spin.setToolTip(
+            "MPI processes when neither NP nor the scheduler (SLURM_NTASKS, PBS_NP) sets them."
+        )
+        run_form.addRow("Default MPI processes:", self.wf_np_spin)
+        self.neb_images_spin = QSpinBox()
+        self.neb_images_spin.setRange(1, 64)
+        self.neb_images_spin.setToolTip(
+            "Images between the start and the end structure (mode source) for the NEB task; "
+            "the MPI process count must be a multiple of it."
+        )
+        run_form.addRow("NEB images:", self.neb_images_spin)
+        outer.addWidget(run_box)
+
+        hint = QLabel(
+            f"With any workflow step ticked, Save writes {workflow.SCRIPT}, one INCAR and "
+            "KPOINTS per step (INCAR.scf, KPOINTS.bands, ...), POSCAR and POTCAR. The script "
+            "runs each step in its own directory (01_relax, 02_scf, 03_bands, 04_dos), carrying "
+            "the relaxed structure and the SCF density forward. Submit it with Job Manager as "
+            "a Bash script, or run it with bash."
+        )
+        hint.setWordWrap(True)
+        outer.addWidget(hint)
+        outer.addStretch(1)
+
+        self.wf_optimize_combo.currentTextChanged.connect(self.update_preview)
+        for check in (self.wf_bands_check, self.wf_dos_check):
+            check.toggled.connect(self.update_preview)
+        for spin in (self.wf_dos_factor_spin, self.wf_np_spin, self.neb_images_spin):
+            spin.valueChanged.connect(self.update_preview)
+        return tab
+
     def _choose_potcar_library(self) -> None:
         start = self.potcar_library_edit.text() or ""
         directory = QFileDialog.getExistingDirectory(self, "Choose the POTCAR library", start)
@@ -571,6 +626,13 @@ class VaspInputDialog(QDialog):
             self.gamma_l_spin.setValue(float(settings.get("langevin_gamma_l", 10.0)))
             self.pmass_spin.setValue(float(settings.get("pmass", 1000.0)))
             self.mode_edit.setText(str(settings.get("mode_source", "") or ""))
+            wf = workflow.options(settings)
+            self.wf_optimize_combo.setCurrentText(wf["wf_optimize"])
+            self.wf_bands_check.setChecked(bool(wf["wf_bands"]))
+            self.wf_dos_check.setChecked(bool(wf["wf_dos"]))
+            self.wf_dos_factor_spin.setValue(int(wf["wf_dos_factor"]))
+            self.wf_np_spin.setValue(int(wf["wf_np"]))
+            self.neb_images_spin.setValue(int(wf["neb_images"]))
             self.extra_edit.setPlainText(str(settings.get("extra_incar", "") or ""))
             self.potcar_check.setChecked(bool(settings.get("recommended_potcar", True)))
             self.kmode_combo.setCurrentText(settings.get("kpoint_mode", writer.KPOINT_MODES[1]))
@@ -629,6 +691,12 @@ class VaspInputDialog(QDialog):
             "langevin_gamma_l": self.gamma_l_spin.value(),
             "pmass": self.pmass_spin.value(),
             "mode_source": self.mode_edit.text().strip(),
+            "wf_optimize": self.wf_optimize_combo.currentText(),
+            "wf_bands": self.wf_bands_check.isChecked(),
+            "wf_dos": self.wf_dos_check.isChecked(),
+            "wf_dos_factor": self.wf_dos_factor_spin.value(),
+            "wf_np": self.wf_np_spin.value(),
+            "neb_images": self.neb_images_spin.value(),
             "extra_incar": self.extra_edit.toPlainText(),
             "recommended_potcar": self.potcar_check.isChecked(),
             "kpoint_mode": self.kmode_combo.currentText(),
@@ -677,15 +745,19 @@ class VaspInputDialog(QDialog):
         self.persistent_settings.update(settings)
         self.structure_panel.refresh_summary(self._cell)
         self._refresh_kpath_label()
+        self.task_combo.setEnabled(not workflow.is_workflow(settings))
         try:
-            preview = writer.build_preview(self._cell, settings)
-        except ValueError as exc:
+            preview = workflow.preview(workflow.build_files(self._cell, settings))
+        except (ValueError, OSError) as exc:
             self.preview.setPlainText(f"! Invalid input: {exc}")
             self._show_warnings([])
             self.save_button.setEnabled(False)
             return
         self.preview.setPlainText(preview)
-        self._show_warnings(writer.validate(self._cell, settings))
+        self._show_warnings(
+            workflow.warnings(self._cell, settings)
+            + writer.validate(self._cell, workflow.validation_settings(settings))
+        )
         self.save_button.setEnabled(True)
 
     def _build_settings(self, settings: Optional[dict] = None) -> dict:
@@ -701,7 +773,7 @@ class VaspInputDialog(QDialog):
 
     def _files(self) -> dict:
         """Every file the dialog would write now, in writing order (ValueError when invalid)."""
-        return writer.build_all(self._cell, self._build_settings())
+        return workflow.build_files(self._cell, self._build_settings())
 
     def _refresh_kpath_label(self) -> None:
         if self._cell is None:
@@ -748,7 +820,7 @@ class VaspInputDialog(QDialog):
             return False
         try:
             return self._files() == saved
-        except ValueError:
+        except (ValueError, OSError):
             return False
 
     def submit_to_cluster(self) -> None:
@@ -759,7 +831,8 @@ class VaspInputDialog(QDialog):
             directory = self._write_files(announce=False)
         if directory is None:
             return  # nothing valid to write, or the save was cancelled
-        # VASP reads its inputs from the working directory; INCAR goes first.
+        # INCAR goes first for a single run; for a workflow or NEB the run script
+        # does, so Job Manager offers to run it with bash.
         paths = [os.path.join(directory, name) for name in self._saved_files or {}]
         name = os.path.basename(os.path.normpath(directory))
         if not cluster_link.submit_to_cluster(self.parent(), paths, name=name):
@@ -779,7 +852,7 @@ class VaspInputDialog(QDialog):
             return None
         try:
             files = self._files()
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return None
         directory = QFileDialog.getExistingDirectory(self, "Choose an output directory")

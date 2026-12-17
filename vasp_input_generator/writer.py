@@ -31,7 +31,9 @@ TASKS = (
     "Optical properties (LOPTICS)",
     "Transition state (improved dimer)",
     "Reaction path (IRC)",
+    "Nudged elastic band (NEB)",
 )
+NEB_TASK = TASKS[13]
 MD_TASKS = TASKS[5:8]
 PHONON_TASKS = TASKS[8:10]
 MODE_TASKS = TASKS[11:13]  # read a starting direction into POSCAR
@@ -340,6 +342,17 @@ def _task_tags(settings: Dict, counts: Optional[Sequence] = None) -> List[tuple]
         ]
         if task == "Transition state (improved dimer)":
             tags.append(("EDIFFG", settings.get("ediffg", -0.02)))
+    elif task == NEB_TASK:
+        # IMAGES with the default negative spring makes the band a nudged
+        # elastic band (VASP wiki, Nudged elastic bands); no VTST tags.
+        tags += [
+            ("IMAGES", max(1, int(settings.get("neb_images", 5) or 5))),
+            ("SPRING", -5),
+            ("IBRION", 1),
+            ("NSW", max(1, nsw)),
+            ("EDIFFG", settings.get("ediffg", -0.02)),
+            ("ISYM", 0),
+        ]
     return tags
 
 
@@ -629,6 +642,8 @@ def build_incar(
     electrons = nelect(counts or [], potcars or [], charge) if charge else None
     if electrons is not None:
         tags.append(("NELECT", electrons))
+    # Steps of a workflow add tags of their own (ICHARG = 11 for a DOS from CHGCAR).
+    tags = _merge(tags, list(settings.get("_overrides") or []))
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
     tags.append(("LCHARG", ".TRUE." if settings.get("lcharg") else ".FALSE."))
     ncore = int(settings.get("ncore", 0) or 0)
@@ -638,13 +653,18 @@ def build_incar(
     extra = str(settings.get("extra_incar") or "").strip()
     extra_tags = _extra_tags(extra)
     # Emit one definition per tag: an extra setting replaces its generated one.
-    lines = [f"{key:<8}= {_format_value(value)}" for key, value in tags if key not in extra_tags]
+    lines = [_assignment(key, value) for key, value in tags if key not in extra_tags]
     if extra:
         lines.append("")
         lines.append("! --- additional tags ---")
         lines.extend(extra.splitlines())
 
     return "\n".join(lines) + "\n"
+
+
+def _assignment(key: str, value) -> str:
+    """``KEY    = value``, keys padded to eight; a longer key keeps a space before '='."""
+    return f"{key:<8}= {_format_value(value)}" if len(key) < 8 else f"{key} = {_format_value(value)}"
 
 
 def _merge(tags: List[tuple], new: List[tuple]) -> List[tuple]:
@@ -996,6 +1016,13 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
 
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:
         messages.append("A relaxation with NSW=0 performs a single point calculation only.")
+    if task == "Band structure (non-SCF)" and not is_hybrid(settings):
+        level = _lmaxmix(settings, sorted_by_species(cell)[1])
+        if level > 2:
+            messages.append(
+                f"LMAXMIX = {level} only helps if the SCF that wrote CHGCAR used it too; "
+                "otherwise rerun the SCF with it (the workflow sets it for you)."
+            )
     line_mode = settings.get("kpoint_mode") == LINE_MODE
     zero_weight = settings.get("kpoint_mode") == ZERO_WEIGHT
     if zero_weight:
