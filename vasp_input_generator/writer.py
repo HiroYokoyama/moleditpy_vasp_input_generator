@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from . import kpath, potentials
 from .cell_model import (
     Cell,
@@ -66,6 +68,12 @@ KPOINT_MODES = (
 
 COORD_MODES = ("Direct (fractional)", "Cartesian")
 
+DIPOLE_MODES = (
+    "None",
+    "Slab: along c (IDIPOL=3)",
+    "Molecule: all directions (IDIPOL=4)",
+)
+
 SPIN_MODES = (
     "Non-spin-polarised",
     "Collinear (ISPIN=2)",
@@ -93,6 +101,7 @@ def default_settings() -> Dict:
         "spin_mode": None,
         "magmom_auto": True,
         "magmom_species": "",
+        "dipole": DIPOLE_MODES[0],
         "ldau": False,
         "ldau_values": "",
         "smearing": SMEARING[0],
@@ -436,7 +445,42 @@ def _lmaxmix(settings: Dict, counts: Optional[Sequence]) -> int:
     return potentials.lmaxmix_for(elements)
 
 
-def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = None) -> str:
+def dipole_centre(cell: Cell) -> Tuple[float, float, float]:
+    """The atoms' centre in fractional coordinates, averaged around each periodic axis.
+
+    A plain mean puts a slab that straddles c = 0 (atoms at 0.95 and 0.05)
+    in the middle of its vacuum; the circular mean finds the slab.
+    """
+    if not cell.atoms:
+        return (0.5, 0.5, 0.5)
+    fract = np.array([np.asarray(atom.fract, dtype=float) for atom in cell.atoms])
+    angles = 2.0 * np.pi * fract
+    centre = []
+    for axis in range(3):
+        s, c = np.sin(angles[:, axis]).mean(), np.cos(angles[:, axis]).mean()
+        if abs(s) < 1e-9 and abs(c) < 1e-9:
+            centre.append(0.5)
+        else:
+            centre.append(float(np.mod(np.arctan2(s, c) / (2.0 * np.pi), 1.0)))
+    return tuple(round(value, 6) for value in centre)
+
+
+def _dipole_tags(settings: Dict, cell: Optional[Cell]) -> List[tuple]:
+    mode = settings.get("dipole", DIPOLE_MODES[0])
+    if mode not in DIPOLE_MODES[1:]:
+        return []
+    tags: List[tuple] = [("LDIPOL", True), ("IDIPOL", 3 if mode == DIPOLE_MODES[1] else 4)]
+    if cell is not None:
+        # VASP's own guess puts the centre opposite the density minimum; giving
+        # the atoms' centre (VASP wiki: the centre of mass for slabs and
+        # molecules) keeps the correction off the atoms.
+        tags.append(("DIPOL", " ".join(f"{value:.6f}" for value in dipole_centre(cell))))
+    return tags
+
+
+def build_incar(
+    settings: Optional[Dict] = None, counts: Optional[Sequence] = None, cell: Optional[Cell] = None
+) -> str:
     settings = {**default_settings(), **(settings or {})}
 
     tags: List[tuple] = [
@@ -460,6 +504,7 @@ def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = No
         tags.append(("LMAXMIX", lmaxmix))
 
     tags += _vdw_tags(settings)
+    tags += _dipole_tags(settings, cell)
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
     tags.append(("LCHARG", ".TRUE." if settings.get("lcharg") else ".FALSE."))
     ncore = int(settings.get("ncore", 0) or 0)
@@ -651,7 +696,7 @@ def build_all(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
     _, counts = sorted_by_species(cell)
     return {
         "POSCAR": build_poscar(cell, settings),
-        "INCAR": build_incar(settings, counts),
+        "INCAR": build_incar(settings, counts, cell),
         "KPOINTS": build_kpoints(cell, settings),
         "POTCAR.readme": build_potcar_notes(cell, settings),
     }
@@ -792,6 +837,18 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 f"No textbook path is known for this {path.lattice} cell; a generic path "
                 "through the zone-face centres is written instead."
             )
+
+    dipole = settings.get("dipole", DIPOLE_MODES[0])
+    if dipole == DIPOLE_MODES[1] and not is_slab:
+        messages.append(
+            "The slab dipole correction acts along c, but this cell has no vacuum layer "
+            "along c."
+        )
+    elif dipole == DIPOLE_MODES[2] and not is_molecule:
+        messages.append(
+            "IDIPOL=4 corrects in all directions and is meant for a molecule in a box, not a "
+            "periodic crystal."
+        )
 
     if float(settings.get("encut", 520.0)) < 300.0:
         messages.append(

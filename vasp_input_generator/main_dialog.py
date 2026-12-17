@@ -291,7 +291,20 @@ class VaspInputDialog(QDialog):
         )
         ldau_form.addRow("U values:", self.ldau_edit)
         outer.addWidget(ldau_box)
+
+        dipole_box = QGroupBox("Dipole correction")
+        dipole_form = QFormLayout(dipole_box)
+        self.dipole_combo = QComboBox()
+        self.dipole_combo.addItems(writer.DIPOLE_MODES)
+        self.dipole_combo.setToolTip(
+            "Corrects the energy, potential and forces for the dipole of an asymmetric "
+            "slab or a polar molecule. DIPOL is set to the atoms' centre."
+        )
+        dipole_form.addRow("Mode:", self.dipole_combo)
+        outer.addWidget(dipole_box)
         outer.addStretch(1)
+
+        self.dipole_combo.currentTextChanged.connect(self.update_preview)
 
         self.ldau_check.toggled.connect(self.update_preview)
         self.ldau_edit.textChanged.connect(self.update_preview)
@@ -421,6 +434,7 @@ class VaspInputDialog(QDialog):
             self.spin_combo.setCurrentText(writer.spin_mode(settings))
             self.magmom_edit.setText(str(settings.get("magmom_species", "") or ""))
             self.ldau_check.setChecked(bool(settings.get("ldau")))
+            self.dipole_combo.setCurrentText(settings.get("dipole", writer.DIPOLE_MODES[0]))
             self.ldau_edit.setText(str(settings.get("ldau_values", "") or ""))
             self.magmom_check.setChecked(bool(settings.get("magmom_auto", True)))
             self.prec_combo.setCurrentText(settings.get("prec", "Accurate"))
@@ -470,6 +484,7 @@ class VaspInputDialog(QDialog):
             "ispin": self.spin_combo.currentText() != writer.SPIN_MODES[0],
             "magmom_species": self.magmom_edit.text(),
             "ldau": self.ldau_check.isChecked(),
+            "dipole": self.dipole_combo.currentText(),
             "ldau_values": self.ldau_edit.text(),
             "magmom_auto": self.magmom_check.isChecked(),
             "prec": self.prec_combo.currentText(),
