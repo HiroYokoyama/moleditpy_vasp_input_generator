@@ -23,23 +23,41 @@ structure, with a live preview of every file before you save.
 - Slabs are built by the separate [Slab Builder](https://github.com/HiroYokoyama/moleditpy_slab_builder) plugin,
   which writes a CIF this plugin reads back
 - **Task presets** — single point, ionic relaxation, ionic + cell relaxation,
-  DOS, non-SCF band structure, NVT molecular dynamics
-- **INCAR control** — functional (PBE / PBEsol / RPBE / LDA), ENCUT, EDIFF/EDIFFG,
-  smearing, spin polarisation with an initial MAGMOM guess, dispersion
+  DOS, non-SCF band structure, NVT / NVE / NPT (Langevin) molecular dynamics,
+  Gamma-point phonons (finite differences or DFPT with the dielectric tensor),
+  optical properties (LOPTICS), improved-dimer transition-state search, IRC and
+  NEB. Dimer and IRC runs take their starting direction from an end structure
+  or from the imaginary mode in a frequency run's OUTCAR
+- **INCAR control** — functional (PBE / PBEsol / RPBE / LDA, HSE06 / PBE0 hybrids,
+  SCAN / r2SCAN meta-GGAs), ENCUT, EDIFF/EDIFFG, smearing, dispersion
   (D2 / D3 / D3-BJ / TS), PREC / ALGO / LREAL / NELM / NCORE, plus a free-text
   block for anything else
+- **Spin** — collinear, noncollinear or spin-orbit coupling, with initial moments
+  typed per species (or a guess); noncollinear MAGMOM is written with three
+  components per atom
+- **Corrections** — DFT+U (Dudarev) with per-species U values, a dipole
+  correction for slabs (IDIPOL=3) or molecules (IDIPOL=4), and the net charge
+  that sets NELECT
 - **K-points** — Gamma-only, Gamma-centred or Monkhorst-Pack meshes with shifts,
-  or an automatic mesh from a target reciprocal-space spacing
+  an automatic mesh from a target reciprocal-space spacing, a line-mode band path
+  chosen from the cell (Setyawan-Curtarolo), or, for a hybrid band structure,
+  the mesh followed by the path at zero weight
+- **Workflows** — relax, then SCF, then band structure and DOS, written as one
+  `run_vasp.sh` that runs each step in its own directory and carries the relaxed
+  structure and the SCF charge density forward. Submit it to a cluster through
+  Job Manager
 - **Selective dynamics** — freeze the atoms currently selected in MoleditPy
-- **POTCAR hint** — a ready-to-run `cat` command using the VASP *recommended*
-  PAW set, in the same element order as the POSCAR (POTCAR files themselves are
-  licensed VASP data and are never generated)
+- **POTCAR** — point it at your own licensed POTCAR library and it assembles
+  POTCAR in POSCAR order, checks ENCUT against ENMAX and writes NELECT from ZVAL;
+  without a library it writes a ready-to-run `cat` command using the VASP
+  *recommended* PAW set (no POTCAR data ships with the plugin)
 
 - **Checks** — a warning strip flags the classic mistakes: a molecule sampled
   with a dense k-mesh, k-points across a slab's vacuum, too little vacuum,
   cut-offs that are too low, a relaxation with zero steps, and charged cells
 
-- **Charged systems** are detected from the molecule and flagged with the NELECT hint
+- **Charged systems** take their charge from the molecule (or a typed value); NELECT
+  is written when the POTCAR library is set
 
 ## Install
 
@@ -54,9 +72,11 @@ unit; reading a `.cif` file directly never needs it.
 
 **File → Export → VASP Input (POSCAR/INCAR)...**
 
-Pick a structure source on the *Structure* tab, set up the run on *Calculation*
-and *K-points*, check the *Preview* tab, then **Save Files...** to write
-`POSCAR`, `INCAR`, `KPOINTS` and `POTCAR.readme` into a directory of your choice.
+Pick a structure source on the *Structure* tab, set up the run on *Calculation*,
+*Corrections* and *K-points*, optionally chain steps on *Workflow*, check the
+*Preview* tab, then **Save Files...** to write `POSCAR`, `INCAR`, `KPOINTS`,
+`POTCAR` (with a library) and `POTCAR.readme` into a directory of your choice.
+A workflow or NEB run writes `run_vasp.sh` with one INCAR and KPOINTS per step.
 
 ## Shared modules
 
