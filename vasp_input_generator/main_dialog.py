@@ -271,6 +271,7 @@ class VaspInputDialog(QDialog):
         self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         self.task_combo.textActivated.connect(self._task_picked)
+        self.functional_combo.textActivated.connect(self._task_picked)
         return tab
 
     def _build_corrections_tab(self) -> QWidget:
@@ -296,11 +297,18 @@ class VaspInputDialog(QDialog):
         self.ldau_edit.textChanged.connect(self.update_preview)
         return tab
 
-    def _task_picked(self, task: str) -> None:
-        """Switch to the line-mode path when the user picks a band structure run."""
-        if task == "Band structure (non-SCF)":
-            self.kmode_combo.setCurrentText(writer.LINE_MODE)
-        elif self.kmode_combo.currentText() == writer.LINE_MODE:
+    def _task_picked(self, *_args) -> None:
+        """Pick the band path the task and functional need.
+
+        A band structure gets the line-mode path, or for a hybrid functional the
+        mesh with zero-weight path points; leaving the band task drops either.
+        """
+        band = self.task_combo.currentText() == "Band structure (non-SCF)"
+        paths = (writer.LINE_MODE, writer.ZERO_WEIGHT)
+        if band:
+            hybrid = self.functional_combo.currentText() in writer.HYBRIDS
+            self.kmode_combo.setCurrentText(writer.ZERO_WEIGHT if hybrid else writer.LINE_MODE)
+        elif self.kmode_combo.currentText() in paths:
             self.kmode_combo.setCurrentText(writer.KPOINT_MODES[1])
 
     def _build_kpoints_tab(self) -> QWidget:

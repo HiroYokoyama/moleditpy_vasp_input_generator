@@ -24,7 +24,24 @@ TASKS = (
     "Molecular dynamics (NVT)",
 )
 
-FUNCTIONALS = ("PBE (POTCAR default)", "PBEsol", "RPBE", "PS (PBEsol)", "LDA (CA)")
+HSE06 = "HSE06 (hybrid)"
+PBE0 = "PBE0 (hybrid)"
+SCAN = "SCAN (meta-GGA)"
+R2SCAN = "r2SCAN (meta-GGA)"
+
+FUNCTIONALS = (
+    "PBE (POTCAR default)",
+    "PBEsol",
+    "RPBE",
+    "PS (PBEsol)",
+    "LDA (CA)",
+    HSE06,
+    PBE0,
+    SCAN,
+    R2SCAN,
+)
+HYBRIDS = (HSE06, PBE0)
+META_GGAS = (SCAN, R2SCAN)
 
 VDW_OPTIONS = ("None", "DFT-D2 (IVDW=1)", "DFT-D3 (IVDW=11)", "DFT-D3(BJ) (IVDW=12)", "TS (IVDW=2)")
 
@@ -36,6 +53,7 @@ SMEARING = (
 )
 
 LINE_MODE = "Line-mode (band path)"
+ZERO_WEIGHT = "Mesh + zero-weight path (hybrid bands)"
 
 KPOINT_MODES = (
     "Gamma-only",
@@ -43,6 +61,7 @@ KPOINT_MODES = (
     "Monkhorst-Pack mesh",
     "Automatic (spacing)",
     LINE_MODE,
+    ZERO_WEIGHT,
 )
 
 COORD_MODES = ("Direct (fractional)", "Cartesian")
@@ -198,6 +217,10 @@ def _task_tags(settings: Dict) -> List[tuple]:
         tags += [("IBRION", 2), ("ISIF", 3), ("NSW", nsw), ("EDIFFG", settings.get("ediffg", -0.02))]
     elif task == "Density of states":
         tags += [("IBRION", -1), ("NSW", 0), ("LORBIT", 11), ("NEDOS", 3001)]
+    elif task == "Band structure (non-SCF)" and is_hybrid(settings):
+        # A hybrid run cannot keep the density fixed (the VASP wiki: never set
+        # ICHARG=11); the path rides along as zero-weight points of an SCF run.
+        tags += [("IBRION", -1), ("NSW", 0), ("LORBIT", 11)]
     elif task == "Band structure (non-SCF)":
         tags += [("IBRION", -1), ("NSW", 0), ("ICHARG", 11), ("LORBIT", 11)]
     elif task == "Molecular dynamics (NVT)":
@@ -217,8 +240,23 @@ def _task_tags(settings: Dict) -> List[tuple]:
     return tags
 
 
+def is_hybrid(settings: Dict) -> bool:
+    return settings.get("functional") in HYBRIDS
+
+
 def _functional_tags(settings: Dict) -> List[tuple]:
     functional = settings.get("functional", FUNCTIONALS[0])
+    if functional in HYBRIDS:
+        tags: List[tuple] = [("LHFCALC", True)]
+        if functional == HSE06:
+            tags.append(("HFSCREEN", 0.2))
+        # Damped with TIME = 0.4 is the hybrid setup that converged for the
+        # Si HSE06 runs this generator was checked against.
+        return tags + [("ALGO", "Damped"), ("TIME", 0.4)]
+    if functional == SCAN:
+        return [("METAGGA", "SCAN"), ("LASPH", True)]
+    if functional == R2SCAN:
+        return [("METAGGA", "R2SCAN"), ("LASPH", True)]
     if functional.startswith("PBE ("):
         return []  # PBE POTCARs already carry GGA = PE
     if functional.startswith("PBEsol") or functional.startswith("PS"):
@@ -411,11 +449,9 @@ def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = No
         ("LREAL", settings.get("lreal", "Auto")),
         ("ISYM", int(settings.get("isym", 2))),
     ]
-    tags += _functional_tags(settings)
+    tags = _merge(tags, _functional_tags(settings))
     tags += _smearing_tags(settings)
-    task_tags = _task_tags(settings)
-    overridden = {key for key, _ in task_tags}
-    tags = [(key, value) for key, value in tags if key not in overridden] + task_tags
+    tags = _merge(tags, _task_tags(settings))
 
     tags += _spin_tags(settings, counts)
     tags += _ldau_tags(settings, counts)
@@ -440,6 +476,12 @@ def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = No
         lines.extend(extra.splitlines())
 
     return "\n".join(lines) + "\n"
+
+
+def _merge(tags: List[tuple], new: List[tuple]) -> List[tuple]:
+    """Append ``new``; a tag already in ``tags`` is replaced rather than repeated."""
+    replaced = {key for key, _ in new}
+    return [(key, value) for key, value in tags if key not in replaced] + list(new)
 
 
 def _format_value(value) -> str:
@@ -519,6 +561,11 @@ def _effective_ismear(settings: Dict) -> int:
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
     ismear = _effective_ismear(settings)
     mesh = _effective_mesh(cell, settings)
+    if settings.get("kpoint_mode") == LINE_MODE and is_hybrid(settings):
+        return [
+            "A hybrid functional cannot run a non-SCF band structure on a line-mode path; "
+            f"choose '{ZERO_WEIGHT}' on the K-points tab."
+        ]
     if ismear in (-4, -5, -14, -15) and settings.get("kpoint_mode") == LINE_MODE:
         return [f"The tetrahedron method (ISMEAR={ismear}) cannot be used with a line-mode k-path; use Gaussian smearing for a band structure."]
     if ismear in (-4, -5, -14, -15) and mesh[0] * mesh[1] * mesh[2] < 4:
@@ -538,6 +585,14 @@ def build_kpoints(cell: Cell, settings: Optional[Dict] = None) -> str:
     if mode == LINE_MODE:
         return kpath.line_mode_kpoints(
             cell, kpath.path_for(cell), int(settings.get("kpath_points", 40) or 40)
+        )
+    if mode == ZERO_WEIGHT:
+        return kpath.zero_weight_kpoints(
+            cell,
+            kpath.path_for(cell),
+            int(settings.get("kpath_points", 40) or 40),
+            _effective_mesh(cell, settings),
+            time_reversal=not is_noncollinear(settings),
         )
     if mode == "Gamma-only":
         mesh, shift, centring = (1, 1, 1), (0.0, 0.0, 0.0), "Gamma"
@@ -690,7 +745,24 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:
         messages.append("A relaxation with NSW=0 performs a single point calculation only.")
     line_mode = settings.get("kpoint_mode") == LINE_MODE
-    if task == "Band structure (non-SCF)":
+    zero_weight = settings.get("kpoint_mode") == ZERO_WEIGHT
+    if zero_weight:
+        if task != "Band structure (non-SCF)":
+            messages.append(
+                "Zero-weight path points only add band energies along the path; use them "
+                "for a band structure run."
+            )
+        messages.append(
+            "The mesh part of KPOINTS lists every point of the full mesh (k and -k paired). "
+            "Pasting the IBZKPT of the SCF run in its place, weights kept, is cheaper; the "
+            "workflow script does this itself."
+        )
+    if task == "Band structure (non-SCF)" and is_hybrid(settings):
+        if not zero_weight:
+            messages.append(
+                f"A hybrid band structure needs '{ZERO_WEIGHT}' on the K-points tab."
+            )
+    elif task == "Band structure (non-SCF)":
         if line_mode:
             messages.append("ICHARG=11 reads CHGCAR from a previous SCF run — copy it in first.")
         else:
@@ -698,8 +770,18 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 "ICHARG=11 reads CHGCAR from a previous SCF run — copy it in, and choose the "
                 "line-mode k-path on the K-points tab for the band structure."
             )
-    if line_mode:
-        if task != "Band structure (non-SCF)":
+    if settings.get("functional") in META_GGAS and settings.get("vdw", "None") != "None":
+        messages.append(
+            "The D2/D3/TS corrections are fitted to GGA functionals; SCAN and r2SCAN "
+            "pair with rVV10 or their own D3 parameters (set them in the additional tags)."
+        )
+    if is_hybrid(settings) and max(mesh) > 6:
+        messages.append(
+            f"A hybrid run on a {mesh[0]}x{mesh[1]}x{mesh[2]} mesh is expensive: the exact "
+            "exchange scales with the square of the k-point count. NKRED can halve it."
+        )
+    if line_mode or zero_weight:
+        if line_mode and task != "Band structure (non-SCF)":
             messages.append(
                 "A line-mode k-path only samples the band path; use it for a non-SCF band "
                 "structure, not for an SCF, relaxation or MD run."
@@ -757,6 +839,8 @@ def _effective_mesh(cell: Cell, settings: Dict) -> Tuple[int, int, int]:
     mode = settings.get("kpoint_mode", KPOINT_MODES[1])
     if mode in ("Gamma-only", LINE_MODE):
         return (1, 1, 1)
+    if mode == ZERO_WEIGHT:
+        return tuple(max(1, int(value)) for value in settings.get("kmesh", [4, 4, 4]))
     if mode == "Automatic (spacing)":
         return kpoint_mesh_from_density(cell, float(settings.get("kspacing", 0.03)))
     return tuple(max(1, int(value)) for value in settings.get("kmesh", [4, 4, 4]))

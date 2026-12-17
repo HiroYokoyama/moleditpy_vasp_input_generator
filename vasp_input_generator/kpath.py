@@ -16,7 +16,7 @@ textbook path of a low-symmetry crystal.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -247,4 +247,84 @@ def line_mode_kpoints(cell: Cell, path: KPath, points_per_segment: int = 40) -> 
             lines.append("")
     while lines and not lines[-1]:
         lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+def path_points(path: KPath, points_per_segment: int = 40) -> List[Tuple[Tuple[float, float, float], str]]:
+    """Points along ``path`` (crystal coordinates), each leg sampled evenly.
+
+    A corner shared by two legs of one run appears once; corners carry their
+    label, the points between them an empty one.
+    """
+    count = max(2, int(points_per_segment))
+    out: List[Tuple[Tuple[float, float, float], str]] = []
+    for run in path.segments:
+        for leg, (start, end) in enumerate(zip(run, run[1:])):
+            a = np.asarray(path.points[start], dtype=float)
+            b = np.asarray(path.points[end], dtype=float)
+            for i in range(0 if leg == 0 else 1, count):
+                t = i / (count - 1)
+                point = tuple(float(v) for v in a + (b - a) * t)
+                label = start if i == 0 else end if i == count - 1 else ""
+                out.append((point, label))
+    return out
+
+
+def full_mesh(mesh: Sequence[int], time_reversal: bool = True) -> List[Tuple[Tuple[float, float, float], int]]:
+    """A Gamma-centred mesh as an explicit list with integer weights.
+
+    With time reversal, k and -k are the same point for the energies and one of
+    each pair is kept with weight 2. No other symmetry is used, so the list
+    stays correct for any cell; the IBZKPT of an SCF run is shorter.
+    """
+    n1, n2, n3 = (max(1, int(v)) for v in mesh)
+    seen = {}
+    order = []
+    for i in range(n1):
+        for j in range(n2):
+            for k in range(n3):
+                key = (i, j, k)
+                if time_reversal:
+                    partner = ((-i) % n1, (-j) % n2, (-k) % n3)
+                    if partner in seen:
+                        seen[partner] += 1
+                        continue
+                seen[key] = 1
+                order.append(key)
+
+    def fold(index: int, n: int) -> float:
+        value = index / n
+        return value - 1.0 if value > 0.5 + 1e-12 else value
+
+    return [((fold(i, n1), fold(j, n2), fold(k, n3)), seen[(i, j, k)]) for i, j, k in order]
+
+
+def zero_weight_kpoints(
+    cell: Cell,
+    path: KPath,
+    points_per_segment: int,
+    mesh: Sequence[int],
+    time_reversal: bool = True,
+) -> str:
+    """Explicit KPOINTS for a hybrid band structure: the SCF mesh, then the path at weight 0.
+
+    The weighted points carry the self-consistent density; the zero-weight ones
+    only get their eigenvalues computed. This is the layout of the VASP wiki's
+    hybrid band-structure recipe, with the full mesh in place of IBZKPT.
+    """
+    weighted = full_mesh(mesh, time_reversal)
+    zero = path_points(path, points_per_segment)
+    n1, n2, n3 = (max(1, int(v)) for v in mesh)
+    title = f"{n1}x{n2}x{n3} mesh + zero-weight path: {path.lattice} {path.text(ascii=True)}"
+    if not path.standard:
+        title += " (generic)"
+    lines = [title, f"{len(weighted) + len(zero):d}", "Reciprocal"]
+    for (x, y, z), weight in weighted:
+        lines.append(f"  {x:.10f} {y:.10f} {z:.10f}  {weight:d}")
+    for point, label in zero:
+        x, y, z = (0.0 if abs(v) < 1e-12 else v for v in point)
+        row = f"  {x:.10f} {y:.10f} {z:.10f}  0"
+        if label:
+            row += f"   ! {_label(label)}"
+        lines.append(row)
     return "\n".join(lines) + "\n"
