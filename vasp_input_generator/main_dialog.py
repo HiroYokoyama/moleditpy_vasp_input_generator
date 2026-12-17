@@ -82,6 +82,7 @@ class VaspInputDialog(QDialog):
         self.tabs.addTab(structure_tab, "Structure")
 
         self.tabs.addTab(self._build_calculation_tab(), "Calculation")
+        self.tabs.addTab(self._build_corrections_tab(), "Corrections")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
 
         self.preview = QPlainTextEdit()
@@ -236,7 +237,7 @@ class VaspInputDialog(QDialog):
         extra_box = QGroupBox("Additional INCAR tags")
         extra_layout = QVBoxLayout(extra_box)
         self.extra_edit = QPlainTextEdit()
-        self.extra_edit.setPlaceholderText("LDAU = .TRUE.\nLDAUTYPE = 2")
+        self.extra_edit.setPlaceholderText("NBANDS = 48\nLASPH = .TRUE.")
         self.extra_edit.setMaximumHeight(110)
         extra_layout.addWidget(self.extra_edit)
         outer.addWidget(extra_box)
@@ -271,6 +272,29 @@ class VaspInputDialog(QDialog):
         self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         self.task_combo.textActivated.connect(self._task_picked)
+        return tab
+
+    def _build_corrections_tab(self) -> QWidget:
+        tab = QWidget()
+        self._corrections_layout = outer = QVBoxLayout(tab)
+
+        ldau_box = QGroupBox("DFT+U (Dudarev, LDAUTYPE = 2)")
+        ldau_form = QFormLayout(ldau_box)
+        self.ldau_check = QCheckBox("Add a Hubbard U")
+        ldau_form.addRow("", self.ldau_check)
+        self.ldau_edit = QLineEdit()
+        self.ldau_edit.setPlaceholderText("Fe=4.0 Ni=6.2   (U - J in eV, per species)")
+        self.ldau_edit.setToolTip(
+            "Effective U per species. The shell follows the element: f for lanthanides "
+            "and actinides, d for transition metals, p otherwise. Species not listed "
+            "get no on-site term (LDAUL = -1). LMAXMIX is raised to 4 (d) or 6 (f)."
+        )
+        ldau_form.addRow("U values:", self.ldau_edit)
+        outer.addWidget(ldau_box)
+        outer.addStretch(1)
+
+        self.ldau_check.toggled.connect(self.update_preview)
+        self.ldau_edit.textChanged.connect(self.update_preview)
         return tab
 
     def _task_picked(self, task: str) -> None:
@@ -389,6 +413,8 @@ class VaspInputDialog(QDialog):
             self.sigma_spin.setValue(float(settings.get("sigma", 0.05)))
             self.spin_combo.setCurrentText(writer.spin_mode(settings))
             self.magmom_edit.setText(str(settings.get("magmom_species", "") or ""))
+            self.ldau_check.setChecked(bool(settings.get("ldau")))
+            self.ldau_edit.setText(str(settings.get("ldau_values", "") or ""))
             self.magmom_check.setChecked(bool(settings.get("magmom_auto", True)))
             self.prec_combo.setCurrentText(settings.get("prec", "Accurate"))
             self.algo_combo.setCurrentText(settings.get("algo", "Normal"))
@@ -436,6 +462,8 @@ class VaspInputDialog(QDialog):
             # Kept for older readers of the saved settings.
             "ispin": self.spin_combo.currentText() != writer.SPIN_MODES[0],
             "magmom_species": self.magmom_edit.text(),
+            "ldau": self.ldau_check.isChecked(),
+            "ldau_values": self.ldau_edit.text(),
             "magmom_auto": self.magmom_check.isChecked(),
             "prec": self.prec_combo.currentText(),
             "algo": self.algo_combo.currentText(),

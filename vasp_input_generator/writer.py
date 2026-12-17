@@ -74,6 +74,8 @@ def default_settings() -> Dict:
         "spin_mode": None,
         "magmom_auto": True,
         "magmom_species": "",
+        "ldau": False,
+        "ldau_values": "",
         "smearing": SMEARING[0],
         "sigma": 0.05,
         "vdw": VDW_OPTIONS[0],
@@ -345,6 +347,57 @@ def _spin_tags(settings: Dict, counts: Optional[Sequence]) -> List[tuple]:
     return tags
 
 
+def hubbard_values(settings: Dict) -> Dict[str, float]:
+    """Effective U (U - J, eV) per species, when DFT+U is on."""
+    if not settings.get("ldau"):
+        return {}
+    return parse_species_values(settings.get("ldau_values", ""), "U value")
+
+
+def _ldau_tags(settings: Dict, counts: Optional[Sequence]) -> List[tuple]:
+    """Dudarev DFT+U (LDAUTYPE=2): only U - J counts, so J is written as 0.
+
+    Species without a U get LDAUL = -1, which switches the on-site term off for them.
+    """
+    if not settings.get("ldau") or not counts:
+        return []
+    values = hubbard_values(settings)
+    elements = [element for element, _ in counts]
+    ldaul, ldauu = [], []
+    for element in elements:
+        u = values.get(element, 0.0)
+        ldaul.append(str(potentials.hubbard_l(element)) if u else "-1")
+        ldauu.append(_number(u))
+    return [
+        ("LDAU", True),
+        ("LDAUTYPE", 2),
+        ("LDAUL", " ".join(ldaul)),
+        ("LDAUU", " ".join(ldauu)),
+        ("LDAUJ", " ".join("0.0" for _ in elements)),
+        ("LDAUPRINT", 1),
+    ]
+
+
+def _lmaxmix(settings: Dict, counts: Optional[Sequence]) -> int:
+    """LMAXMIX for runs whose on-site density matters.
+
+    VASP's default (2) drops the d/f part of the density it mixes and writes to
+    CHGCAR: DFT+U often needs 4 (d) or 6 (f), and reading a CHGCAR with
+    ICHARG=11 strictly needs it, as does noncollinear magnetism.
+    """
+    if not counts:
+        return 2
+    task = settings.get("task", TASKS[0])
+    if not (settings.get("ldau") or task == "Band structure (non-SCF)" or is_noncollinear(settings)):
+        return 2
+    if settings.get("ldau"):
+        values = hubbard_values(settings)
+        elements = [element for element, _ in counts if values.get(element)]
+    else:
+        elements = [element for element, _ in counts]
+    return potentials.lmaxmix_for(elements)
+
+
 def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = None) -> str:
     settings = {**default_settings(), **(settings or {})}
 
@@ -365,6 +418,10 @@ def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = No
     tags = [(key, value) for key, value in tags if key not in overridden] + task_tags
 
     tags += _spin_tags(settings, counts)
+    tags += _ldau_tags(settings, counts)
+    lmaxmix = _lmaxmix(settings, counts)
+    if lmaxmix > 2:
+        tags.append(("LMAXMIX", lmaxmix))
 
     tags += _vdw_tags(settings)
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
@@ -614,6 +671,20 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "The automatic MAGMOM guess gives every atom a moment; for a molecule set the "
             "moments per species (e.g. O=1 for O2) so the run starts in the intended spin state."
         )
+
+    if settings.get("ldau"):
+        values = hubbard_values(settings)
+        present = set(cell.elements)
+        if not any(values.values()):
+            messages.append("DFT+U is on but no species has a U value (write e.g. Fe=4.0).")
+        stray = sorted(set(values) - present)
+        if stray:
+            messages.append(f"U is given for {', '.join(stray)}, which is not in the structure.")
+        if values and spin_mode(settings) == SPIN_MODES[0]:
+            messages.append(
+                "DFT+U is usually run spin-polarised for open-shell d or f ions; check that a "
+                "non-spin-polarised run is what you intend."
+            )
 
     task = settings.get("task", TASKS[0])
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:

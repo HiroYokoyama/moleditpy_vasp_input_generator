@@ -79,3 +79,32 @@ def default_moment(element: str) -> float:
 def magmom_defaults(counts: Sequence[Tuple[str, int]]) -> str:
     """A conservative MAGMOM guess: 5 µB for 3d/4d/5d metals, 0.6 otherwise."""
     return " ".join(f"{count}*{default_moment(element)}" for element, count in counts)
+
+
+_D_BLOCK = frozenset(
+    "Sc Ti V Cr Mn Fe Co Ni Cu Zn Y Zr Nb Mo Tc Ru Rh Pd Ag Cd "
+    "Hf Ta W Re Os Ir Pt Au Hg".split()
+)
+_F_BLOCK = frozenset(
+    "La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu "
+    "Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr".split()
+)
+
+
+def hubbard_l(element: str) -> int:
+    """The shell a Hubbard U acts on: f (3) for lanthanides and actinides,
+    d (2) for transition metals, p (1) for everything else."""
+    if element in _F_BLOCK:
+        return 3
+    if element in _D_BLOCK:
+        return 2
+    return 1
+
+
+def lmaxmix_for(elements: Sequence[str]) -> int:
+    """LMAXMIX that keeps the on-site density of these elements: 6 with f, 4 with d, else 2."""
+    if any(element in _F_BLOCK for element in elements):
+        return 6
+    if any(element in _D_BLOCK for element in elements):
+        return 4
+    return 2
