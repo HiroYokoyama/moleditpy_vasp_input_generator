@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import kpath, potentials
+from . import kpath, modes, potentials
 from .cell_model import (
     Cell,
     group_by_species,
@@ -24,7 +24,17 @@ TASKS = (
     "Density of states",
     "Band structure (non-SCF)",
     "Molecular dynamics (NVT)",
+    "Molecular dynamics (NVE)",
+    "Molecular dynamics (NPT)",
+    "Phonons (finite differences)",
+    "Phonons + dielectric (DFPT)",
+    "Optical properties (LOPTICS)",
+    "Transition state (improved dimer)",
+    "Reaction path (IRC)",
 )
+MD_TASKS = TASKS[5:8]
+PHONON_TASKS = TASKS[8:10]
+MODE_TASKS = TASKS[11:13]  # read a starting direction into POSCAR
 
 HSE06 = "HSE06 (hybrid)"
 PBE0 = "PBE0 (hybrid)"
@@ -127,6 +137,11 @@ def default_settings() -> Dict:
         "charge_from_molecule": True,
         "temperature": 300.0,
         "potim": 1.0,
+        "pressure": 0.0,  # kB, NPT
+        "langevin_gamma": 10.0,  # 1/ps, atoms, NPT
+        "langevin_gamma_l": 10.0,  # 1/ps, lattice, NPT
+        "pmass": 1000.0,  # amu, NPT
+        "mode_source": "",  # end structure or OUTCAR for dimer / IRC
         "supercell": [1, 1, 1],
         "padding": 6.0,
         "cubic_box": False,
@@ -176,7 +191,15 @@ def build_poscar(cell: Cell, settings: Optional[Dict] = None) -> str:
         line += f"   ! {atom.label}"
         lines.append(line)
 
+    if settings.get("task") in MODE_TASKS and str(settings.get("mode_source") or "").strip():
+        # The dimer axis / IRC direction goes where VASP reads velocities.
+        lines.extend(modes.velocity_block(starting_mode(cell, settings).vectors))
+
     return "\n".join(lines) + "\n"
+
+
+def starting_mode(cell: Cell, settings: Dict) -> "modes.Mode":
+    return modes.mode_for(cell, str(settings.get("mode_source") or "").strip())
 
 
 def frozen_cell_indices(cell: Cell, settings: Dict) -> set:
@@ -218,7 +241,7 @@ def frozen_cell_indices(cell: Cell, settings: Dict) -> set:
 # --------------------------------------------------------------------------
 
 
-def _task_tags(settings: Dict) -> List[tuple]:
+def _task_tags(settings: Dict, counts: Optional[Sequence] = None) -> List[tuple]:
     task = settings.get("task", TASKS[0])
     nsw = int(settings.get("nsw", 100))
     tags: List[tuple] = []
@@ -251,6 +274,72 @@ def _task_tags(settings: Dict) -> List[tuple]:
             # leave it. VASP's MD guidance is ISYM = 0.
             ("ISYM", 0),
         ]
+    elif task == "Molecular dynamics (NVE)":
+        # Andersen with zero collision probability is the VASP wiki's NVE recipe
+        # (and that of the si_md_nve run); TEBEG only draws the start velocities.
+        tags += [
+            ("IBRION", 0),
+            ("MDALGO", 1),
+            ("ANDERSEN_PROB", 0.0),
+            ("NSW", max(1, nsw)),
+            ("POTIM", settings.get("potim", 1.0)),
+            ("TEBEG", settings.get("temperature", 300.0)),
+            ("ISYM", 0),
+        ]
+    elif task == "Molecular dynamics (NPT)":
+        # Langevin thermostat on atoms and lattice with Parrinello-Rahman
+        # dynamics (VASP wiki, NpT ensemble): both frictions must be set,
+        # their defaults of zero give another ensemble.
+        species = len(counts) if counts else 1
+        gamma = _number(float(settings.get("langevin_gamma", 10.0)))
+        tags += [
+            ("IBRION", 0),
+            ("MDALGO", 3),
+            ("ISIF", 3),
+            ("NSW", max(1, nsw)),
+            ("POTIM", settings.get("potim", 1.0)),
+            ("TEBEG", settings.get("temperature", 300.0)),
+            ("TEEND", settings.get("temperature", 300.0)),
+            ("PSTRESS", float(settings.get("pressure", 0.0))),
+            ("LANGEVIN_GAMMA", " ".join([gamma] * species)),
+            ("LANGEVIN_GAMMA_L", float(settings.get("langevin_gamma_l", 10.0))),
+            ("PMASS", float(settings.get("pmass", 1000.0))),
+            ("ISYM", 0),
+        ]
+    elif task == "Phonons (finite differences)":
+        tags += [
+            ("IBRION", 5),
+            ("POTIM", 0.015),
+            ("NFREE", 2),
+            ("NSW", 1),
+            ("EDIFF", min(float(settings.get("ediff", 1e-6)), 1e-8)),
+        ]
+    elif task == "Phonons + dielectric (DFPT)":
+        tags += [
+            ("IBRION", 8),
+            ("NSW", 1),
+            ("LEPSILON", True),
+            ("LREAL", ".FALSE."),
+            ("EDIFF", min(float(settings.get("ediff", 1e-6)), 1e-8)),
+        ]
+    elif task == "Optical properties (LOPTICS)":
+        tags += [
+            ("IBRION", -1),
+            ("NSW", 0),
+            ("LOPTICS", True),
+            ("CSHIFT", 0.1),
+            ("NEDOS", 2000),
+        ]
+    elif task in MODE_TASKS:
+        tags += [
+            ("IBRION", 44 if task == "Transition state (improved dimer)" else 40),
+            ("NSW", max(1, nsw)),
+            ("EDIFF", min(float(settings.get("ediff", 1e-6)), 1e-7)),
+            # Symmetrised forces would hold the system on the saddle point.
+            ("ISYM", 0),
+        ]
+        if task == "Transition state (improved dimer)":
+            tags.append(("EDIFFG", settings.get("ediffg", -0.02)))
     return tags
 
 
@@ -526,7 +615,7 @@ def build_incar(
     ]
     tags = _merge(tags, _functional_tags(settings))
     tags += _smearing_tags(settings)
-    tags = _merge(tags, _task_tags(settings))
+    tags = _merge(tags, _task_tags(settings, counts))
 
     tags += _spin_tags(settings, counts)
     tags += _ldau_tags(settings, counts)
@@ -639,6 +728,11 @@ def _effective_ismear(settings: Dict) -> int:
 
 
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
+    if settings.get("task") in MODE_TASKS and str(settings.get("mode_source") or "").strip():
+        try:
+            starting_mode(cell, settings)
+        except (ValueError, OSError) as exc:
+            return [str(exc)]
     ismear = _effective_ismear(settings)
     mesh = _effective_mesh(cell, settings)
     if settings.get("kpoint_mode") == LINE_MODE and is_hybrid(settings):
@@ -860,6 +954,46 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             )
 
     task = settings.get("task", TASKS[0])
+    if task == "Molecular dynamics (NPT)" and (is_molecule or is_slab):
+        messages.append(
+            "NPT lets the cell shrink and shear; a molecule in a box or a slab with vacuum "
+            "would collapse its vacuum. Use NVT or NVE."
+        )
+    if task in PHONON_TASKS and not is_molecule:
+        messages.append(
+            "These are the Gamma-point modes of this cell; phonon dispersion needs a "
+            "supercell (Structure tab) or a tool such as phonopy."
+        )
+    if task in PHONON_TASKS and task_relaxation_hint(settings):
+        messages.append(
+            "Frequencies are only meaningful at a minimum: relax the structure tightly "
+            "(EDIFFG around -0.001) before the phonon run."
+        )
+    if task == "Optical properties (LOPTICS)" and "NBANDS" not in _extra_tags(
+        str(settings.get("extra_incar") or "")
+    ):
+        messages.append(
+            "LOPTICS needs many empty bands: set NBANDS to two or three times the default in "
+            "the additional tags (the Si optics run used 24 for 8 valence electrons)."
+        )
+    if task in MODE_TASKS:
+        source = str(settings.get("mode_source") or "").strip()
+        if not source:
+            messages.append(
+                f"{task.split(' (')[0]} runs start along a guessed reaction direction: choose an "
+                "end structure or the OUTCAR of a frequency run as the mode source."
+            )
+        else:
+            try:
+                messages.append(f"Starting direction: {starting_mode(cell, settings).source}.")
+            except (ValueError, OSError):
+                pass  # reported by input_errors
+        if task == "Reaction path (IRC)":
+            messages.append(
+                "IRC starts from a converged transition state; run the dimer search (and a "
+                "frequency check with one imaginary mode) first."
+            )
+
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:
         messages.append("A relaxation with NSW=0 performs a single point calculation only.")
     line_mode = settings.get("kpoint_mode") == LINE_MODE
@@ -992,6 +1126,11 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             )
 
     return messages
+
+
+def task_relaxation_hint(settings: Dict) -> bool:
+    """True when the phonon run is not set up as part of a relax-first workflow."""
+    return not settings.get("wf_optimize") or settings.get("wf_optimize") == "None"
 
 
 def _effective_mesh(cell: Cell, settings: Dict) -> Tuple[int, int, int]:

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -35,6 +37,15 @@ from . import PLUGIN_NAME, PLUGIN_VERSION
 from . import cluster_link, kpath, writer
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
+
+
+def _scrolled(widget: QWidget) -> QScrollArea:
+    """A tab page that scrolls instead of forcing the dialog taller than the screen."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(widget)
+    return area
 
 
 class VaspInputDialog(QDialog):
@@ -79,8 +90,8 @@ class VaspInputDialog(QDialog):
         structure_layout.addStretch(1)
         self.tabs.addTab(structure_tab, "Structure")
 
-        self.tabs.addTab(self._build_calculation_tab(), "Calculation")
-        self.tabs.addTab(self._build_corrections_tab(), "Corrections")
+        self.tabs.addTab(_scrolled(self._build_calculation_tab()), "Calculation")
+        self.tabs.addTab(_scrolled(self._build_corrections_tab()), "Corrections")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
 
         self.preview = QPlainTextEdit()
@@ -230,7 +241,48 @@ class VaspInputDialog(QDialog):
         self.potim_spin.setSingleStep(0.1)
         self.potim_spin.setSuffix(" fs")
         md_form.addRow("POTIM:", self.potim_spin)
+        self.pressure_spin = QDoubleSpinBox()
+        self.pressure_spin.setRange(-1e6, 1e6)
+        self.pressure_spin.setDecimals(1)
+        self.pressure_spin.setSuffix(" kB")
+        self.pressure_spin.setToolTip("External pressure for NPT (PSTRESS); 1 kB = 0.1 GPa.")
+        md_form.addRow("Pressure (NPT):", self.pressure_spin)
+        self.gamma_spin = QDoubleSpinBox()
+        self.gamma_spin.setRange(0.0, 1000.0)
+        self.gamma_spin.setSuffix(" 1/ps")
+        self.gamma_spin.setToolTip("Langevin friction on the atoms (LANGEVIN_GAMMA, every species).")
+        md_form.addRow("Atom friction (NPT):", self.gamma_spin)
+        self.gamma_l_spin = QDoubleSpinBox()
+        self.gamma_l_spin.setRange(0.0, 1000.0)
+        self.gamma_l_spin.setSuffix(" 1/ps")
+        self.gamma_l_spin.setToolTip("Langevin friction on the lattice (LANGEVIN_GAMMA_L).")
+        md_form.addRow("Lattice friction (NPT):", self.gamma_l_spin)
+        self.pmass_spin = QDoubleSpinBox()
+        self.pmass_spin.setRange(1.0, 1e7)
+        self.pmass_spin.setDecimals(0)
+        self.pmass_spin.setSuffix(" amu")
+        self.pmass_spin.setToolTip(
+            "Fictitious lattice mass (PMASS). System-dependent: the VASP wiki advises testing it."
+        )
+        md_form.addRow("Lattice mass (NPT):", self.pmass_spin)
         outer.addWidget(md_box)
+
+        ts_box = QGroupBox("Transition state / IRC")
+        ts_form = QFormLayout(ts_box)
+        mode_row = QHBoxLayout()
+        self.mode_edit = QLineEdit()
+        self.mode_edit.setPlaceholderText("End structure (POSCAR, CONTCAR, CIF) or OUTCAR of a frequency run")
+        self.mode_edit.setToolTip(
+            "The starting direction of a dimer or IRC run, written as POSCAR's velocity "
+            "block: towards an end structure (same atoms, POSCAR order), or along the "
+            "largest imaginary mode of an IBRION=5-8 OUTCAR."
+        )
+        mode_button = QPushButton("Browse...")
+        mode_button.clicked.connect(self._choose_mode_source)
+        mode_row.addWidget(self.mode_edit, 1)
+        mode_row.addWidget(mode_button)
+        ts_form.addRow("Mode source:", mode_row)
+        outer.addWidget(ts_box)
 
         extra_box = QGroupBox("Additional INCAR tags")
         extra_layout = QVBoxLayout(extra_box)
@@ -272,7 +324,17 @@ class VaspInputDialog(QDialog):
             self.lreal_combo,
         ):
             widget.currentTextChanged.connect(self.update_preview)
-        for widget in (self.encut_spin, self.ediffg_spin, self.sigma_spin, self.temp_spin, self.potim_spin):
+        for widget in (
+            self.encut_spin,
+            self.ediffg_spin,
+            self.sigma_spin,
+            self.temp_spin,
+            self.potim_spin,
+            self.pressure_spin,
+            self.gamma_spin,
+            self.gamma_l_spin,
+            self.pmass_spin,
+        ):
             widget.valueChanged.connect(self.update_preview)
         for widget in (self.nsw_spin, self.nelm_spin, self.ncore_spin):
             widget.valueChanged.connect(self.update_preview)
@@ -285,6 +347,7 @@ class VaspInputDialog(QDialog):
             widget.toggled.connect(self.update_preview)
         self.ediff_edit.textChanged.connect(self.update_preview)
         self.potcar_library_edit.editingFinished.connect(self.update_preview)
+        self.mode_edit.editingFinished.connect(self.update_preview)
         self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         self.task_combo.textActivated.connect(self._task_picked)
@@ -348,6 +411,14 @@ class VaspInputDialog(QDialog):
         directory = QFileDialog.getExistingDirectory(self, "Choose the POTCAR library", start)
         if directory:
             self.potcar_library_edit.setText(directory)
+            self.update_preview()
+
+    def _choose_mode_source(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose the end structure or OUTCAR", self.mode_edit.text() or ""
+        )
+        if path:
+            self.mode_edit.setText(path)
             self.update_preview()
 
     def _charge_source_changed(self, from_molecule: bool) -> None:
@@ -495,6 +566,11 @@ class VaspInputDialog(QDialog):
             self.lcharg_check.setChecked(bool(settings.get("lcharg", True)))
             self.temp_spin.setValue(float(settings.get("temperature", 300.0)))
             self.potim_spin.setValue(float(settings.get("potim", 1.0)))
+            self.pressure_spin.setValue(float(settings.get("pressure", 0.0)))
+            self.gamma_spin.setValue(float(settings.get("langevin_gamma", 10.0)))
+            self.gamma_l_spin.setValue(float(settings.get("langevin_gamma_l", 10.0)))
+            self.pmass_spin.setValue(float(settings.get("pmass", 1000.0)))
+            self.mode_edit.setText(str(settings.get("mode_source", "") or ""))
             self.extra_edit.setPlainText(str(settings.get("extra_incar", "") or ""))
             self.potcar_check.setChecked(bool(settings.get("recommended_potcar", True)))
             self.kmode_combo.setCurrentText(settings.get("kpoint_mode", writer.KPOINT_MODES[1]))
@@ -548,6 +624,11 @@ class VaspInputDialog(QDialog):
             "lcharg": self.lcharg_check.isChecked(),
             "temperature": self.temp_spin.value(),
             "potim": self.potim_spin.value(),
+            "pressure": self.pressure_spin.value(),
+            "langevin_gamma": self.gamma_spin.value(),
+            "langevin_gamma_l": self.gamma_l_spin.value(),
+            "pmass": self.pmass_spin.value(),
+            "mode_source": self.mode_edit.text().strip(),
             "extra_incar": self.extra_edit.toPlainText(),
             "recommended_potcar": self.potcar_check.isChecked(),
             "kpoint_mode": self.kmode_combo.currentText(),
