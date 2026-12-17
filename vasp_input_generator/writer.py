@@ -120,6 +120,11 @@ def default_settings() -> Dict:
         "selective_dynamics": False,
         "frozen_indices": [],
         "recommended_potcar": True,
+        # A folder of the user's own licensed potentials; empty = only the notes.
+        "potcar_library": "",
+        # Net charge of the cell; NELECT is written when the POTCARs are known.
+        "net_charge": 0,
+        "charge_from_molecule": True,
         "temperature": 300.0,
         "potim": 1.0,
         "supercell": [1, 1, 1],
@@ -478,8 +483,34 @@ def _dipole_tags(settings: Dict, cell: Optional[Cell]) -> List[tuple]:
     return tags
 
 
+def potcar_set(cell: Cell, settings: Dict) -> Tuple[List[potentials.PotcarInfo], List[str]]:
+    """The potentials from the user's library in POSCAR order, and the names not found.
+
+    Both lists are empty when no library is set.
+    """
+    library = str(settings.get("potcar_library") or "").strip()
+    if not library:
+        return [], []
+    _, counts = sorted_by_species(cell)
+    names = potentials.potcar_names(
+        [element for element, _ in counts], bool(settings.get("recommended_potcar", True))
+    )
+    return potentials.resolve_library(library, names, settings.get("functional", FUNCTIONALS[0]))
+
+
+def nelect(counts: Sequence, potcars: Sequence, charge: float) -> Optional[float]:
+    """Electrons for a cell of this net charge: the POTCARs' valence minus the charge."""
+    if not potcars or len(potcars) != len(counts):
+        return None
+    neutral = sum(info.zval * count for info, (_element, count) in zip(potcars, counts))
+    return neutral - float(charge)
+
+
 def build_incar(
-    settings: Optional[Dict] = None, counts: Optional[Sequence] = None, cell: Optional[Cell] = None
+    settings: Optional[Dict] = None,
+    counts: Optional[Sequence] = None,
+    cell: Optional[Cell] = None,
+    potcars: Optional[Sequence] = None,
 ) -> str:
     settings = {**default_settings(), **(settings or {})}
 
@@ -505,6 +536,10 @@ def build_incar(
 
     tags += _vdw_tags(settings)
     tags += _dipole_tags(settings, cell)
+    charge = float(settings.get("net_charge", 0) or 0)
+    electrons = nelect(counts or [], potcars or [], charge) if charge else None
+    if electrons is not None:
+        tags.append(("NELECT", electrons))
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
     tags.append(("LCHARG", ".TRUE." if settings.get("lcharg") else ".FALSE."))
     ncore = int(settings.get("ncore", 0) or 0)
@@ -662,13 +697,38 @@ def build_kpoints(cell: Cell, settings: Optional[Dict] = None) -> str:
 # --------------------------------------------------------------------------
 
 
-def build_potcar_notes(cell: Cell, settings: Optional[Dict] = None) -> str:
+def build_potcar_notes(
+    cell: Cell,
+    settings: Optional[Dict] = None,
+    found: Optional[Sequence] = None,
+    missing: Optional[Sequence[str]] = None,
+) -> str:
     settings = {**default_settings(), **(settings or {})}
     _, counts = sorted_by_species(cell)
     elements = [element for element, _ in counts]
     recommended = bool(settings.get("recommended_potcar", True))
     names = potentials.potcar_names(elements, recommended)
     potcar_dir = potentials.potcar_directory(settings.get("functional", FUNCTIONALS[0]))
+    if found is None and missing is None:
+        found, missing = potcar_set(cell, settings)
+    found, missing = list(found or []), list(missing or [])
+
+    if found and not missing:
+        lines = [
+            "# POTCAR was assembled from your library, in POSCAR element order:",
+            "#",
+        ]
+        for info, (element, count) in zip(found, counts):
+            lines.append(
+                f"#   {element:<3} x{count:<4} {info.titel:<32} ENMAX = {info.enmax:7.1f} eV"
+                f"   ZVAL = {info.zval:g}"
+            )
+        top = max(found, key=lambda info: info.enmax)
+        lines += [
+            "#",
+            f"# Largest ENMAX: {top.enmax:.1f} eV ({top.name}); ENCUT = {float(settings.get('encut', 0)):g} eV.",
+        ]
+        return "\n".join(lines) + "\n"
 
     lines = [
         "# POTCAR is licensed VASP data and cannot be generated here.",
@@ -678,35 +738,48 @@ def build_potcar_notes(cell: Cell, settings: Optional[Dict] = None) -> str:
         "#",
         potentials.concat_command(names, potcar_dir),
     ]
-    missing = potentials.unmapped_elements(elements)
-    if missing and recommended:
+    if missing:
+        lines.append(
+            "# Not found in the POTCAR library "
+            f"({settings.get('potcar_library')}): " + ", ".join(missing)
+        )
+    unmapped = potentials.unmapped_elements(elements)
+    if unmapped and recommended:
         lines.append(
             "# No recommended-set entry for: "
-            + ", ".join(missing)
+            + ", ".join(unmapped)
             + " (plain symbol used)."
         )
     return "\n".join(lines) + "\n"
 
 
 def build_all(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
+    """Every file to write, in writing order; POTCAR only when the library holds them all."""
     settings = {**default_settings(), **(settings or {})}
     errors = input_errors(cell, settings)
     if errors:
         raise ValueError("\n".join(errors))
     _, counts = sorted_by_species(cell)
-    return {
-        "POSCAR": build_poscar(cell, settings),
-        "INCAR": build_incar(settings, counts, cell),
+    found, missing = potcar_set(cell, settings)
+    potcars = found if found and not missing else []
+    files = {
+        "INCAR": build_incar(settings, counts, cell, potcars),
         "KPOINTS": build_kpoints(cell, settings),
-        "POTCAR.readme": build_potcar_notes(cell, settings),
+        "POSCAR": build_poscar(cell, settings),
     }
+    if potcars:
+        files["POTCAR"] = potentials.assemble_potcar(potcars)
+    files["POTCAR.readme"] = build_potcar_notes(cell, settings, found, missing)
+    return files
 
 
 def build_preview(cell: Cell, settings: Optional[Dict] = None) -> str:
     files = build_all(cell, settings)
     chunks = []
-    for name in ("INCAR", "KPOINTS", "POSCAR", "POTCAR.readme"):
-        chunks.append(f"{'=' * 28} {name} {'=' * 28}\n{files[name]}")
+    for name, text in files.items():
+        if name == "POTCAR":
+            text = "(assembled from your library; see POTCAR.readme for what it holds)\n"
+        chunks.append(f"{'=' * 28} {name} {'=' * 28}\n{text}")
     return "\n".join(chunks)
 
 
@@ -850,16 +923,37 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "periodic crystal."
         )
 
-    if float(settings.get("encut", 520.0)) < 300.0:
+    encut = float(settings.get("encut", 520.0))
+    found, missing = potcar_set(cell, settings)
+    variable_cell = task in ("Relax ions + cell", "Molecular dynamics (NPT)")
+    if missing:
         messages.append(
-            f"ENCUT={settings.get('encut')} eV is low; use at least 1.3x the largest ENMAX in "
-            "your POTCARs (typically 400-520 eV)."
+            "Not in the POTCAR library: " + ", ".join(missing)
+            + ". POTCAR is not written; check the folder or the potential names."
         )
-    if task == "Relax ions + cell" and float(settings.get("encut", 520.0)) < 600.0:
-        messages.append(
-            "A variable-cell relaxation suffers Pulay stress — raise ENCUT by ~30% or re-relax "
-            "at the final volume."
-        )
+    if found and not missing:
+        top = max(found, key=lambda info: info.enmax)
+        if encut < top.enmax:
+            messages.append(
+                f"ENCUT={encut:g} eV is below the largest ENMAX in the POTCAR ({top.enmax:.1f} eV, "
+                f"{top.name}); the basis is not converged. Use at least {top.enmax:.0f} eV."
+            )
+        elif variable_cell and encut < 1.3 * top.enmax:
+            messages.append(
+                f"A variable-cell run suffers Pulay stress: use ENCUT of about 1.3 x ENMAX "
+                f"({1.3 * top.enmax:.0f} eV) rather than {encut:g} eV."
+            )
+    else:
+        if encut < 300.0:
+            messages.append(
+                f"ENCUT={settings.get('encut')} eV is low; use at least 1.3x the largest ENMAX in "
+                "your POTCARs (typically 400-520 eV)."
+            )
+        if variable_cell and encut < 600.0:
+            messages.append(
+                "A variable-cell run suffers Pulay stress — raise ENCUT by ~30% or re-relax "
+                "at the final volume."
+            )
 
     if settings.get("selective_dynamics"):
         if not settings.get("frozen_indices"):
@@ -874,12 +968,20 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 "editing the T/F flags in POSCAR."
             )
 
-    if net_charge:
-        messages.append(
-            f"The molecule carries a net charge of {net_charge:+d}. VASP neutralises the cell with "
-            "a uniform background, so set NELECT (neutral value - charge) and consider a "
-            "monopole correction."
-        )
+    charge = int(net_charge or settings.get("net_charge", 0) or 0)
+    if charge:
+        if found and not missing:
+            messages.append(
+                f"The cell carries a net charge of {charge:+d}: NELECT is written from the POTCAR "
+                "valences. VASP adds a uniform compensating background, so consider the "
+                "monopole correction (Corrections tab, dipole correction)."
+            )
+        else:
+            messages.append(
+                f"The cell carries a net charge of {charge:+d}. VASP neutralises the cell with "
+                "a uniform background, so set NELECT (neutral value - charge) — choose a POTCAR "
+                "library to have it computed — and consider a monopole correction."
+            )
 
     if is_molecule:
         gap = _vacuum_gap(cell, settings)

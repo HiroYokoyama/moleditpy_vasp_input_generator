@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -34,8 +35,6 @@ from . import PLUGIN_NAME, PLUGIN_VERSION
 from . import cluster_link, kpath, writer
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
-
-_FILE_ORDER = ("INCAR", "KPOINTS", "POSCAR", "POTCAR.readme")
 
 
 class VaspInputDialog(QDialog):
@@ -241,8 +240,25 @@ class VaspInputDialog(QDialog):
         extra_layout.addWidget(self.extra_edit)
         outer.addWidget(extra_box)
 
-        self.potcar_check = QCheckBox("Use the VASP recommended PAW set in the POTCAR hint")
-        outer.addWidget(self.potcar_check)
+        potcar_box = QGroupBox("POTCAR")
+        potcar_form = QFormLayout(potcar_box)
+        self.potcar_check = QCheckBox("Use the VASP recommended PAW set (Fe_pv, Ti_sv, ...)")
+        potcar_form.addRow("", self.potcar_check)
+        library_row = QHBoxLayout()
+        self.potcar_library_edit = QLineEdit()
+        self.potcar_library_edit.setPlaceholderText("Folder of your licensed potentials (optional)")
+        self.potcar_library_edit.setToolTip(
+            "Point at a folder holding <name>/POTCAR, or potpaw_PBE.64 / potpaw_LDA.64 sets "
+            "inside it. POTCAR is then assembled in POSCAR order, ENCUT is checked against "
+            "ENMAX and NELECT is written for a charged cell. Without it only a note on "
+            "assembling POTCAR is written."
+        )
+        library_button = QPushButton("Browse...")
+        library_button.clicked.connect(self._choose_potcar_library)
+        library_row.addWidget(self.potcar_library_edit, 1)
+        library_row.addWidget(library_button)
+        potcar_form.addRow("Library:", library_row)
+        outer.addWidget(potcar_box)
         outer.addStretch(1)
 
         for widget in (
@@ -268,6 +284,7 @@ class VaspInputDialog(QDialog):
         ):
             widget.toggled.connect(self.update_preview)
         self.ediff_edit.textChanged.connect(self.update_preview)
+        self.potcar_library_edit.editingFinished.connect(self.update_preview)
         self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         self.task_combo.textActivated.connect(self._task_picked)
@@ -302,13 +319,40 @@ class VaspInputDialog(QDialog):
         )
         dipole_form.addRow("Mode:", self.dipole_combo)
         outer.addWidget(dipole_box)
+
+        charge_box = QGroupBox("Charge")
+        charge_form = QFormLayout(charge_box)
+        self.charge_from_molecule_check = QCheckBox("Use the molecule's formal charge")
+        charge_form.addRow("", self.charge_from_molecule_check)
+        self.charge_spin = QSpinBox()
+        self.charge_spin.setRange(-50, 50)
+        self.charge_spin.setToolTip(
+            "Net charge of the cell. NELECT = POTCAR valence electrons - charge is written "
+            "when a POTCAR library is set."
+        )
+        charge_form.addRow("Net charge:", self.charge_spin)
+        outer.addWidget(charge_box)
         outer.addStretch(1)
+
+        self.charge_from_molecule_check.toggled.connect(self._charge_source_changed)
+        self.charge_spin.valueChanged.connect(self.update_preview)
 
         self.dipole_combo.currentTextChanged.connect(self.update_preview)
 
         self.ldau_check.toggled.connect(self.update_preview)
         self.ldau_edit.textChanged.connect(self.update_preview)
         return tab
+
+    def _choose_potcar_library(self) -> None:
+        start = self.potcar_library_edit.text() or ""
+        directory = QFileDialog.getExistingDirectory(self, "Choose the POTCAR library", start)
+        if directory:
+            self.potcar_library_edit.setText(directory)
+            self.update_preview()
+
+    def _charge_source_changed(self, from_molecule: bool) -> None:
+        self.charge_spin.setEnabled(not from_molecule)
+        self.update_preview()
 
     def _task_picked(self, *_args) -> None:
         """Pick the band path the task and functional need.
@@ -435,6 +479,11 @@ class VaspInputDialog(QDialog):
             self.magmom_edit.setText(str(settings.get("magmom_species", "") or ""))
             self.ldau_check.setChecked(bool(settings.get("ldau")))
             self.dipole_combo.setCurrentText(settings.get("dipole", writer.DIPOLE_MODES[0]))
+            self.potcar_library_edit.setText(str(settings.get("potcar_library", "") or ""))
+            from_molecule = bool(settings.get("charge_from_molecule", True))
+            self.charge_from_molecule_check.setChecked(from_molecule)
+            self.charge_spin.setEnabled(not from_molecule)
+            self.charge_spin.setValue(int(settings.get("net_charge", 0) or 0))
             self.ldau_edit.setText(str(settings.get("ldau_values", "") or ""))
             self.magmom_check.setChecked(bool(settings.get("magmom_auto", True)))
             self.prec_combo.setCurrentText(settings.get("prec", "Accurate"))
@@ -485,6 +534,9 @@ class VaspInputDialog(QDialog):
             "magmom_species": self.magmom_edit.text(),
             "ldau": self.ldau_check.isChecked(),
             "dipole": self.dipole_combo.currentText(),
+            "potcar_library": self.potcar_library_edit.text().strip(),
+            "charge_from_molecule": self.charge_from_molecule_check.isChecked(),
+            "net_charge": self.charge_spin.value(),
             "ldau_values": self.ldau_edit.text(),
             "magmom_auto": self.magmom_check.isChecked(),
             "prec": self.prec_combo.currentText(),
@@ -540,6 +592,8 @@ class VaspInputDialog(QDialog):
             return
 
         self._net_charge = self._molecule_charge()
+        settings = self._build_settings(settings)
+        self.persistent_settings.update(settings)
         self.structure_panel.refresh_summary(self._cell)
         self._refresh_kpath_label()
         try:
@@ -550,8 +604,23 @@ class VaspInputDialog(QDialog):
             self.save_button.setEnabled(False)
             return
         self.preview.setPlainText(preview)
-        self._show_warnings(writer.validate(self._cell, settings, net_charge=self._net_charge))
+        self._show_warnings(writer.validate(self._cell, settings))
         self.save_button.setEnabled(True)
+
+    def _build_settings(self, settings: Optional[dict] = None) -> dict:
+        """The settings to write with: the molecule's charge filled in when asked for."""
+        settings = dict(settings if settings is not None else self.read_settings())
+        if settings.get("charge_from_molecule", True):
+            settings["net_charge"] = self._net_charge
+            if self.charge_spin.value() != self._net_charge:
+                self.charge_spin.blockSignals(True)
+                self.charge_spin.setValue(self._net_charge)
+                self.charge_spin.blockSignals(False)
+        return settings
+
+    def _files(self) -> dict:
+        """Every file the dialog would write now, in writing order (ValueError when invalid)."""
+        return writer.build_all(self._cell, self._build_settings())
 
     def _refresh_kpath_label(self) -> None:
         if self._cell is None:
@@ -593,10 +662,11 @@ class VaspInputDialog(QDialog):
         """True when the last written files still hold what the dialog would write."""
         if not self._saved_directory or self._cell is None:
             return False
-        if not all(os.path.isfile(os.path.join(self._saved_directory, n)) for n in _FILE_ORDER):
+        saved = self._saved_files or {}
+        if not all(os.path.isfile(os.path.join(self._saved_directory, n)) for n in saved):
             return False
         try:
-            return writer.build_all(self._cell, self.read_settings()) == self._saved_files
+            return self._files() == saved
         except ValueError:
             return False
 
@@ -609,7 +679,7 @@ class VaspInputDialog(QDialog):
         if directory is None:
             return  # nothing valid to write, or the save was cancelled
         # VASP reads its inputs from the working directory; INCAR goes first.
-        paths = [os.path.join(directory, name) for name in _FILE_ORDER]
+        paths = [os.path.join(directory, name) for name in self._saved_files or {}]
         name = os.path.basename(os.path.normpath(directory))
         if not cluster_link.submit_to_cluster(self.parent(), paths, name=name):
             QMessageBox.warning(
@@ -627,7 +697,7 @@ class VaspInputDialog(QDialog):
             QMessageBox.warning(self, "VASP Input Generator", "There is no valid structure to write.")
             return None
         try:
-            files = writer.build_all(self._cell, self.read_settings())
+            files = self._files()
         except ValueError as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return None
@@ -635,7 +705,7 @@ class VaspInputDialog(QDialog):
         if not directory:
             return None
 
-        existing = [name for name in _FILE_ORDER if os.path.exists(os.path.join(directory, name))]
+        existing = [name for name in files if os.path.exists(os.path.join(directory, name))]
         if existing:
             answer = QMessageBox.question(
                 self,
@@ -646,9 +716,11 @@ class VaspInputDialog(QDialog):
                 return None
 
         try:
-            for name in _FILE_ORDER:
-                with open(os.path.join(directory, name), "w", encoding="utf-8", newline="\n") as handle:
-                    handle.write(files[name])
+            for name, text in files.items():
+                # POTCAR is copied as it is: its own line endings, not rewritten.
+                newline = "" if name == "POTCAR" else "\n"
+                with open(os.path.join(directory, name), "w", encoding="utf-8", newline=newline) as handle:
+                    handle.write(text)
         except OSError as exc:
             QMessageBox.critical(self, "VASP Input Generator", f"Could not write the files:\n{exc}")
             return None
@@ -657,6 +729,6 @@ class VaspInputDialog(QDialog):
         self._saved_files = dict(files)
         if announce:
             QMessageBox.information(
-                self, "VASP Input Generator", f"Wrote {', '.join(_FILE_ORDER)} to\n{directory}"
+                self, "VASP Input Generator", f"Wrote {', '.join(files)} to\n{directory}"
             )
         return directory

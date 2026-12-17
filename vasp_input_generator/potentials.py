@@ -7,7 +7,10 @@ table fall back to the plain element symbol.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+import os
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 RECOMMENDED_PAW: Dict[str, str] = {
     "H": "H", "He": "He", "Li": "Li_sv", "Be": "Be", "B": "B", "C": "C",
@@ -108,3 +111,98 @@ def lmaxmix_for(elements: Sequence[str]) -> int:
     if any(element in _D_BLOCK for element in elements):
         return 4
     return 2
+
+
+# --------------------------------------------------------------------------
+# the user's own POTCAR library
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PotcarInfo:
+    """One potential found in the user's library, with the header values we use."""
+
+    name: str  # e.g. "Fe_pv"
+    path: str
+    titel: str  # e.g. "PAW_PBE Fe_pv 02Aug2007"
+    enmax: float  # eV
+    zval: float  # valence electrons
+
+
+_TITEL = re.compile(r"^\s*TITEL\s*=\s*(.+?)\s*$", re.MULTILINE)
+_ENMAX = re.compile(r"\bENMAX\s*=\s*([-+0-9.Ee]+)")
+_ZVAL = re.compile(r"\bZVAL\s*=\s*([-+0-9.Ee]+)")
+
+
+def read_potcar_header(path: str, name: str = "") -> PotcarInfo:
+    """TITEL, ENMAX and ZVAL from the first header of a POTCAR file."""
+    with open(path, encoding="ascii", errors="replace") as handle:
+        head = "".join(line for _, line in zip(range(400), handle))
+    titel, enmax, zval = _TITEL.search(head), _ENMAX.search(head), _ZVAL.search(head)
+    if not (titel and enmax and zval):
+        raise ValueError(f"{path} does not look like a POTCAR (no TITEL, ENMAX or ZVAL).")
+    return PotcarInfo(
+        name or os.path.basename(os.path.dirname(path)),
+        path,
+        titel.group(1),
+        float(enmax.group(1)),
+        float(zval.group(1)),
+    )
+
+
+def _set_folders(library: str, lda: bool) -> List[str]:
+    """Sub-folders that hold a potential set of the right functional, best first.
+
+    Accepts the layouts VASP ships (potpaw_PBE, potpaw_PBE.64, potpaw_LDA.54, ...)
+    and plain PBE/LDA folders; the library may also be such a folder itself.
+    """
+    folders = [library]
+    try:
+        entries = sorted(os.listdir(library), reverse=True)  # .64 before .54 before plain
+    except OSError:
+        return folders
+    for entry in entries:
+        upper = entry.upper()
+        full = os.path.join(library, entry)
+        if not os.path.isdir(full):
+            continue
+        if lda and "LDA" in upper or not lda and "PBE" in upper and "LDA" not in upper:
+            folders.append(full)
+    return folders
+
+
+def find_potcar(library: str, name: str, functional: str = "PBE") -> Optional[str]:
+    lda = str(functional).upper().startswith("LDA")
+    for folder in _set_folders(library, lda):
+        path = os.path.join(folder, name, "POTCAR")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def resolve_library(
+    library: str, names: Sequence[str], functional: str = "PBE"
+) -> Tuple[List[PotcarInfo], List[str]]:
+    """The potentials for ``names`` in order, and the names that were not found."""
+    found: List[PotcarInfo] = []
+    missing: List[str] = []
+    for name in names:
+        path = find_potcar(library, name, functional)
+        if path is None:
+            missing.append(name)
+            continue
+        try:
+            found.append(read_potcar_header(path, name))
+        except (OSError, ValueError):
+            missing.append(name)
+    return found, missing
+
+
+def assemble_potcar(potcars: Sequence[PotcarInfo]) -> str:
+    """The POTCAR file: each potential's file, in order, as VASP expects."""
+    parts = []
+    for info in potcars:
+        with open(info.path, encoding="ascii", errors="strict", newline="") as handle:
+            text = handle.read()
+        parts.append(text if text.endswith("\n") else text + "\n")
+    return "".join(parts)
