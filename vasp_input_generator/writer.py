@@ -47,6 +47,13 @@ KPOINT_MODES = (
 
 COORD_MODES = ("Direct (fractional)", "Cartesian")
 
+SPIN_MODES = (
+    "Non-spin-polarised",
+    "Collinear (ISPIN=2)",
+    "Noncollinear (LNONCOLLINEAR)",
+    "Spin-orbit coupling (LSORBIT)",
+)
+
 
 def default_settings() -> Dict:
     return {
@@ -63,7 +70,10 @@ def default_settings() -> Dict:
         "lreal": "Auto",
         "ncore": 4,
         "ispin": False,
+        # None: follow the older "ispin" switch, so saved projects keep their meaning.
+        "spin_mode": None,
         "magmom_auto": True,
+        "magmom_species": "",
         "smearing": SMEARING[0],
         "sigma": 0.05,
         "vdw": VDW_OPTIONS[0],
@@ -243,6 +253,98 @@ def _smearing_tags(settings: Dict) -> List[tuple]:
     return tags
 
 
+def spin_mode(settings: Dict) -> str:
+    """The spin treatment, reading the older on/off ``ispin`` switch when unset."""
+    mode = settings.get("spin_mode")
+    if mode in SPIN_MODES:
+        return mode
+    return SPIN_MODES[1] if settings.get("ispin") else SPIN_MODES[0]
+
+
+def is_noncollinear(settings: Dict) -> bool:
+    return spin_mode(settings) in SPIN_MODES[2:]
+
+
+def parse_species_values(text: str, what: str = "value") -> Dict[str, float]:
+    """``Fe=3 O=0.6`` (commas, semicolons or new lines also separate) -> {"Fe": 3.0, "O": 0.6}."""
+    values: Dict[str, float] = {}
+    for item in re.split(r"[\s,;]+", str(text or "").strip()):
+        if not item:
+            continue
+        element, sep, number = item.partition("=")
+        element = element.strip().capitalize()
+        if not sep or not re.fullmatch(r"[A-Z][a-z]?", element):
+            raise ValueError(f"Write each {what} as Element=number, e.g. Fe=3 (got '{item}').")
+        try:
+            values[element] = float(number)
+        except ValueError:
+            raise ValueError(f"'{number}' is not a number in '{item}'.") from None
+    return values
+
+
+def species_moments(settings: Dict, counts: Sequence) -> List[Tuple[str, int, float]]:
+    """(element, count, initial moment) in POSCAR order.
+
+    Moments typed per species win; the rest take the automatic guess when it is
+    on, and zero otherwise.
+    """
+    typed = parse_species_values(settings.get("magmom_species", ""), "moment")
+    auto = bool(settings.get("magmom_auto", True))
+    rows = []
+    for element, count in counts:
+        if element in typed:
+            moment = typed[element]
+        elif auto:
+            moment = potentials.default_moment(element)
+        else:
+            moment = 0.0
+        rows.append((element, int(count), moment))
+    return rows
+
+
+def _number(value: float) -> str:
+    return repr(round(float(value), 6))
+
+
+def magmom_value(settings: Dict, counts: Sequence) -> str:
+    """MAGMOM: one value per atom, or three (x y z) per atom for a noncollinear run.
+
+    Noncollinear moments point along the spin quantisation axis (SAXIS, z by
+    default), so each atom gets ``0 0 m``.
+    """
+    chunks = []
+    for _element, count, moment in species_moments(settings, counts):
+        if not is_noncollinear(settings):
+            chunks.append(f"{count}*{_number(moment)}")
+        elif moment == 0:
+            chunks.append(f"{3 * count}*0")
+        else:
+            chunks.append(" ".join([f"0 0 {_number(moment)}"] * count))
+    return " ".join(chunks)
+
+
+def _spin_tags(settings: Dict, counts: Optional[Sequence]) -> List[tuple]:
+    mode = spin_mode(settings)
+    if mode == SPIN_MODES[0]:
+        return []
+    if mode == SPIN_MODES[1]:
+        tags: List[tuple] = [("ISPIN", 2)]
+    elif mode == SPIN_MODES[2]:
+        tags = [("LNONCOLLINEAR", True)]
+    else:
+        tags = [("LSORBIT", True)]
+    if mode != SPIN_MODES[1]:
+        # The gradient correction is not rotationally invariant in the form
+        # VASP uses by default; noncollinear GGA runs switch the compatibility off.
+        tags.append(("GGA_COMPAT", False))
+    want_magmom = settings.get("magmom_auto", True) or str(settings.get("magmom_species") or "").strip()
+    if counts and (want_magmom or mode != SPIN_MODES[1]):
+        # A noncollinear run always gets MAGMOM: its default (NIONS*1 values)
+        # is the wrong length for three components per atom.
+        tags.append(("MAGMOM", magmom_value(settings, counts)))
+    return tags
+
+
 def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = None) -> str:
     settings = {**default_settings(), **(settings or {})}
 
@@ -262,10 +364,7 @@ def build_incar(settings: Optional[Dict] = None, counts: Optional[Sequence] = No
     overridden = {key for key, _ in task_tags}
     tags = [(key, value) for key, value in tags if key not in overridden] + task_tags
 
-    if settings.get("ispin"):
-        tags.append(("ISPIN", 2))
-        if settings.get("magmom_auto") and counts:
-            tags.append(("MAGMOM", potentials.magmom_defaults(counts)))
+    tags += _spin_tags(settings, counts)
 
     tags += _vdw_tags(settings)
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
@@ -501,6 +600,19 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
         messages.append(
             "A molecule has discrete levels — Gaussian (ISMEAR=0) with a small SIGMA is the "
             "safe choice; MP or tetrahedron smearing is for metals."
+        )
+
+    mode = spin_mode(settings)
+    if is_noncollinear(settings):
+        messages.append(
+            f"{mode.split(' (')[0]} runs need the vasp_ncl executable (vasp_std stops with a "
+            "MAGMOM/LNONCOLLINEAR error)."
+        )
+    if mode != SPIN_MODES[0] and is_molecule and not str(settings.get("magmom_species") or "").strip() \
+            and settings.get("magmom_auto", True):
+        messages.append(
+            "The automatic MAGMOM guess gives every atom a moment; for a molecule set the "
+            "moments per species (e.g. O=1 for O2) so the run starts in the intended spin state."
         )
 
     task = settings.get("task", TASKS[0])

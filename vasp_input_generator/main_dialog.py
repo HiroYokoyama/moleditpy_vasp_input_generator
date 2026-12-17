@@ -179,10 +179,22 @@ class VaspInputDialog(QDialog):
         self.sigma_spin.setDecimals(3)
         self.sigma_spin.setSingleStep(0.01)
         elec_form.addRow("SIGMA:", self.sigma_spin)
-        self.spin_check = QCheckBox("Spin polarised (ISPIN=2)")
-        elec_form.addRow("", self.spin_check)
-        self.magmom_check = QCheckBox("Write an initial MAGMOM guess")
+        self.spin_combo = QComboBox()
+        self.spin_combo.addItems(writer.SPIN_MODES)
+        self.spin_combo.setToolTip(
+            "Noncollinear and spin-orbit runs write three MAGMOM components per atom "
+            "and need the vasp_ncl executable."
+        )
+        elec_form.addRow("Spin:", self.spin_combo)
+        self.magmom_check = QCheckBox("Guess initial moments (5 \u00b5B for d metals, 0.6 otherwise)")
         elec_form.addRow("", self.magmom_check)
+        self.magmom_edit = QLineEdit()
+        self.magmom_edit.setPlaceholderText("Fe=3 O=0   (per species; overrides the guess)")
+        self.magmom_edit.setToolTip(
+            "Initial magnetic moment per species in \u00b5B, written into MAGMOM in POSCAR "
+            "order. Species not listed take the guess, or 0 when the guess is off."
+        )
+        elec_form.addRow("Moments:", self.magmom_edit)
         self.prec_combo = QComboBox()
         self.prec_combo.addItems(["Normal", "Accurate", "Single", "Low"])
         elec_form.addRow("PREC:", self.prec_combo)
@@ -238,6 +250,7 @@ class VaspInputDialog(QDialog):
             self.functional_combo,
             self.vdw_combo,
             self.smearing_combo,
+            self.spin_combo,
             self.prec_combo,
             self.algo_combo,
             self.lreal_combo,
@@ -248,7 +261,6 @@ class VaspInputDialog(QDialog):
         for widget in (self.nsw_spin, self.nelm_spin, self.ncore_spin):
             widget.valueChanged.connect(self.update_preview)
         for widget in (
-            self.spin_check,
             self.magmom_check,
             self.lwave_check,
             self.lcharg_check,
@@ -256,6 +268,7 @@ class VaspInputDialog(QDialog):
         ):
             widget.toggled.connect(self.update_preview)
         self.ediff_edit.textChanged.connect(self.update_preview)
+        self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         self.task_combo.textActivated.connect(self._task_picked)
         return tab
@@ -374,7 +387,8 @@ class VaspInputDialog(QDialog):
             self.vdw_combo.setCurrentText(settings.get("vdw", writer.VDW_OPTIONS[0]))
             self.smearing_combo.setCurrentText(settings.get("smearing", writer.SMEARING[0]))
             self.sigma_spin.setValue(float(settings.get("sigma", 0.05)))
-            self.spin_check.setChecked(bool(settings.get("ispin")))
+            self.spin_combo.setCurrentText(writer.spin_mode(settings))
+            self.magmom_edit.setText(str(settings.get("magmom_species", "") or ""))
             self.magmom_check.setChecked(bool(settings.get("magmom_auto", True)))
             self.prec_combo.setCurrentText(settings.get("prec", "Accurate"))
             self.algo_combo.setCurrentText(settings.get("algo", "Normal"))
@@ -418,7 +432,10 @@ class VaspInputDialog(QDialog):
             "vdw": self.vdw_combo.currentText(),
             "smearing": self.smearing_combo.currentText(),
             "sigma": self.sigma_spin.value(),
-            "ispin": self.spin_check.isChecked(),
+            "spin_mode": self.spin_combo.currentText(),
+            # Kept for older readers of the saved settings.
+            "ispin": self.spin_combo.currentText() != writer.SPIN_MODES[0],
+            "magmom_species": self.magmom_edit.text(),
             "magmom_auto": self.magmom_check.isChecked(),
             "prec": self.prec_combo.currentText(),
             "algo": self.algo_combo.currentText(),

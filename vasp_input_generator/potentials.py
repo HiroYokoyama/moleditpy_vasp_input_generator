@@ -65,14 +65,17 @@ def concat_command(names: Sequence[str], potcar_dir: str = "$VASP_PP_PATH/potpaw
     return f"cat {parts} > POTCAR"
 
 
+_MAGNETIC = frozenset(
+    "Sc Ti V Cr Mn Fe Co Ni Cu Y Zr Nb Mo Tc Ru Rh Pd Ag "
+    "Hf Ta W Re Os Ir Pt Au".split()
+)
+
+
+def default_moment(element: str) -> float:
+    """A conservative starting moment: 5 µB for 3d/4d/5d metals, 0.6 otherwise."""
+    return 5.0 if element in _MAGNETIC else 0.6
+
+
 def magmom_defaults(counts: Sequence[Tuple[str, int]]) -> str:
     """A conservative MAGMOM guess: 5 µB for 3d/4d/5d metals, 0.6 otherwise."""
-    magnetic = set(
-        "Sc Ti V Cr Mn Fe Co Ni Cu Y Zr Nb Mo Tc Ru Rh Pd Ag "
-        "Hf Ta W Re Os Ir Pt Au".split()
-    )
-    chunks = []
-    for element, count in counts:
-        moment = 5.0 if element in magnetic else 0.6
-        chunks.append(f"{count}*{moment}")
-    return " ".join(chunks)
+    return " ".join(f"{count}*{default_moment(element)}" for element, count in counts)
