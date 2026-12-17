@@ -8,12 +8,14 @@ from PySide6.QtWidgets import QMessageBox
 from .writer import default_settings
 
 PLUGIN_NAME = "VASP Input Generator"
-PLUGIN_VERSION = "0.13.0"
+PLUGIN_VERSION = "0.14.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate VASP POSCAR/INCAR/KPOINTS inputs from the current molecule "
-    "(in a vacuum box) or from a CIF crystal structure, with supercells and "
-    "recommended PAW potential hints."
+    "(in a vacuum box) or from a CIF crystal structure: relaxations, band paths, "
+    "DOS, MD (NVT/NVE/NPT), phonons, optics, dimer/IRC/NEB, spin-orbit, DFT+U and "
+    "hybrids, POTCAR assembly from your own library, and relax-SCF-bands-DOS "
+    "workflows as one run script."
 )
 PLUGIN_CATEGORY = "Export"
 PLUGIN_TAGS = ["DFT", "Generator"]

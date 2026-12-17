@@ -7,7 +7,10 @@ table fall back to the plain element symbol.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+import os
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 RECOMMENDED_PAW: Dict[str, str] = {
     "H": "H", "He": "He", "Li": "Li_sv", "Be": "Be", "B": "B", "C": "C",
@@ -65,14 +68,141 @@ def concat_command(names: Sequence[str], potcar_dir: str = "$VASP_PP_PATH/potpaw
     return f"cat {parts} > POTCAR"
 
 
+_MAGNETIC = frozenset(
+    "Sc Ti V Cr Mn Fe Co Ni Cu Y Zr Nb Mo Tc Ru Rh Pd Ag "
+    "Hf Ta W Re Os Ir Pt Au".split()
+)
+
+
+def default_moment(element: str) -> float:
+    """A conservative starting moment: 5 µB for 3d/4d/5d metals, 0.6 otherwise."""
+    return 5.0 if element in _MAGNETIC else 0.6
+
+
 def magmom_defaults(counts: Sequence[Tuple[str, int]]) -> str:
     """A conservative MAGMOM guess: 5 µB for 3d/4d/5d metals, 0.6 otherwise."""
-    magnetic = set(
-        "Sc Ti V Cr Mn Fe Co Ni Cu Y Zr Nb Mo Tc Ru Rh Pd Ag "
-        "Hf Ta W Re Os Ir Pt Au".split()
+    return " ".join(f"{count}*{default_moment(element)}" for element, count in counts)
+
+
+_D_BLOCK = frozenset(
+    "Sc Ti V Cr Mn Fe Co Ni Cu Zn Y Zr Nb Mo Tc Ru Rh Pd Ag Cd "
+    "Hf Ta W Re Os Ir Pt Au Hg".split()
+)
+_F_BLOCK = frozenset(
+    "La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu "
+    "Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr".split()
+)
+
+
+def hubbard_l(element: str) -> int:
+    """The shell a Hubbard U acts on: f (3) for lanthanides and actinides,
+    d (2) for transition metals, p (1) for everything else."""
+    if element in _F_BLOCK:
+        return 3
+    if element in _D_BLOCK:
+        return 2
+    return 1
+
+
+def lmaxmix_for(elements: Sequence[str]) -> int:
+    """LMAXMIX that keeps the on-site density of these elements: 6 with f, 4 with d, else 2."""
+    if any(element in _F_BLOCK for element in elements):
+        return 6
+    if any(element in _D_BLOCK for element in elements):
+        return 4
+    return 2
+
+
+# --------------------------------------------------------------------------
+# the user's own POTCAR library
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PotcarInfo:
+    """One potential found in the user's library, with the header values we use."""
+
+    name: str  # e.g. "Fe_pv"
+    path: str
+    titel: str  # e.g. "PAW_PBE Fe_pv 02Aug2007"
+    enmax: float  # eV
+    zval: float  # valence electrons
+
+
+_TITEL = re.compile(r"^\s*TITEL\s*=\s*(.+?)\s*$", re.MULTILINE)
+_ENMAX = re.compile(r"\bENMAX\s*=\s*([-+0-9.Ee]+)")
+_ZVAL = re.compile(r"\bZVAL\s*=\s*([-+0-9.Ee]+)")
+
+
+def read_potcar_header(path: str, name: str = "") -> PotcarInfo:
+    """TITEL, ENMAX and ZVAL from the first header of a POTCAR file."""
+    with open(path, encoding="ascii", errors="replace") as handle:
+        head = "".join(line for _, line in zip(range(400), handle))
+    titel, enmax, zval = _TITEL.search(head), _ENMAX.search(head), _ZVAL.search(head)
+    if not (titel and enmax and zval):
+        raise ValueError(f"{path} does not look like a POTCAR (no TITEL, ENMAX or ZVAL).")
+    return PotcarInfo(
+        name or os.path.basename(os.path.dirname(path)),
+        path,
+        titel.group(1),
+        float(enmax.group(1)),
+        float(zval.group(1)),
     )
-    chunks = []
-    for element, count in counts:
-        moment = 5.0 if element in magnetic else 0.6
-        chunks.append(f"{count}*{moment}")
-    return " ".join(chunks)
+
+
+def _set_folders(library: str, lda: bool) -> List[str]:
+    """Sub-folders that hold a potential set of the right functional, best first.
+
+    Accepts the layouts VASP ships (potpaw_PBE, potpaw_PBE.64, potpaw_LDA.54, ...)
+    and plain PBE/LDA folders; the library may also be such a folder itself.
+    """
+    folders = [library]
+    try:
+        entries = sorted(os.listdir(library), reverse=True)  # .64 before .54 before plain
+    except OSError:
+        return folders
+    for entry in entries:
+        upper = entry.upper()
+        full = os.path.join(library, entry)
+        if not os.path.isdir(full):
+            continue
+        if lda and "LDA" in upper or not lda and "PBE" in upper and "LDA" not in upper:
+            folders.append(full)
+    return folders
+
+
+def find_potcar(library: str, name: str, functional: str = "PBE") -> Optional[str]:
+    lda = str(functional).upper().startswith("LDA")
+    for folder in _set_folders(library, lda):
+        path = os.path.join(folder, name, "POTCAR")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def resolve_library(
+    library: str, names: Sequence[str], functional: str = "PBE"
+) -> Tuple[List[PotcarInfo], List[str]]:
+    """The potentials for ``names`` in order, and the names that were not found."""
+    found: List[PotcarInfo] = []
+    missing: List[str] = []
+    for name in names:
+        path = find_potcar(library, name, functional)
+        if path is None:
+            missing.append(name)
+            continue
+        try:
+            found.append(read_potcar_header(path, name))
+        except (OSError, ValueError):
+            missing.append(name)
+    return found, missing
+
+
+def assemble_potcar(potcars: Sequence[PotcarInfo]) -> str:
+    """The POTCAR file: each potential's file, in order, as VASP expects."""
+    parts = []
+    for info in potcars:
+        with open(info.path, encoding="ascii", errors="strict", newline="") as handle:
+            text = handle.read()
+        parts.append(text if text.endswith("\n") else text + "\n")
+    return "".join(parts)

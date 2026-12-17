@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -32,11 +34,18 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, writer
+from . import cluster_link, kpath, workflow, writer
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
 
-_FILE_ORDER = ("INCAR", "KPOINTS", "POSCAR", "POTCAR.readme")
+
+def _scrolled(widget: QWidget) -> QScrollArea:
+    """A tab page that scrolls instead of forcing the dialog taller than the screen."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(widget)
+    return area
 
 
 class VaspInputDialog(QDialog):
@@ -81,8 +90,10 @@ class VaspInputDialog(QDialog):
         structure_layout.addStretch(1)
         self.tabs.addTab(structure_tab, "Structure")
 
-        self.tabs.addTab(self._build_calculation_tab(), "Calculation")
+        self.tabs.addTab(_scrolled(self._build_calculation_tab()), "Calculation")
+        self.tabs.addTab(_scrolled(self._build_corrections_tab()), "Corrections")
         self.tabs.addTab(self._build_kpoints_tab(), "K-points")
+        self.tabs.addTab(_scrolled(self._build_workflow_tab()), "Workflow")
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -179,10 +190,22 @@ class VaspInputDialog(QDialog):
         self.sigma_spin.setDecimals(3)
         self.sigma_spin.setSingleStep(0.01)
         elec_form.addRow("SIGMA:", self.sigma_spin)
-        self.spin_check = QCheckBox("Spin polarised (ISPIN=2)")
-        elec_form.addRow("", self.spin_check)
-        self.magmom_check = QCheckBox("Write an initial MAGMOM guess")
+        self.spin_combo = QComboBox()
+        self.spin_combo.addItems(writer.SPIN_MODES)
+        self.spin_combo.setToolTip(
+            "Noncollinear and spin-orbit runs write three MAGMOM components per atom "
+            "and need the vasp_ncl executable."
+        )
+        elec_form.addRow("Spin:", self.spin_combo)
+        self.magmom_check = QCheckBox("Guess initial moments (5 \u00b5B for d metals, 0.6 otherwise)")
         elec_form.addRow("", self.magmom_check)
+        self.magmom_edit = QLineEdit()
+        self.magmom_edit.setPlaceholderText("Fe=3 O=0   (per species; overrides the guess)")
+        self.magmom_edit.setToolTip(
+            "Initial magnetic moment per species in \u00b5B, written into MAGMOM in POSCAR "
+            "order. Species not listed take the guess, or 0 when the guess is off."
+        )
+        elec_form.addRow("Moments:", self.magmom_edit)
         self.prec_combo = QComboBox()
         self.prec_combo.addItems(["Normal", "Accurate", "Single", "Low"])
         elec_form.addRow("PREC:", self.prec_combo)
@@ -219,18 +242,76 @@ class VaspInputDialog(QDialog):
         self.potim_spin.setSingleStep(0.1)
         self.potim_spin.setSuffix(" fs")
         md_form.addRow("POTIM:", self.potim_spin)
+        self.pressure_spin = QDoubleSpinBox()
+        self.pressure_spin.setRange(-1e6, 1e6)
+        self.pressure_spin.setDecimals(1)
+        self.pressure_spin.setSuffix(" kB")
+        self.pressure_spin.setToolTip("External pressure for NPT (PSTRESS); 1 kB = 0.1 GPa.")
+        md_form.addRow("Pressure (NPT):", self.pressure_spin)
+        self.gamma_spin = QDoubleSpinBox()
+        self.gamma_spin.setRange(0.0, 1000.0)
+        self.gamma_spin.setSuffix(" 1/ps")
+        self.gamma_spin.setToolTip("Langevin friction on the atoms (LANGEVIN_GAMMA, every species).")
+        md_form.addRow("Atom friction (NPT):", self.gamma_spin)
+        self.gamma_l_spin = QDoubleSpinBox()
+        self.gamma_l_spin.setRange(0.0, 1000.0)
+        self.gamma_l_spin.setSuffix(" 1/ps")
+        self.gamma_l_spin.setToolTip("Langevin friction on the lattice (LANGEVIN_GAMMA_L).")
+        md_form.addRow("Lattice friction (NPT):", self.gamma_l_spin)
+        self.pmass_spin = QDoubleSpinBox()
+        self.pmass_spin.setRange(1.0, 1e7)
+        self.pmass_spin.setDecimals(0)
+        self.pmass_spin.setSuffix(" amu")
+        self.pmass_spin.setToolTip(
+            "Fictitious lattice mass (PMASS). System-dependent: the VASP wiki advises testing it."
+        )
+        md_form.addRow("Lattice mass (NPT):", self.pmass_spin)
         outer.addWidget(md_box)
+
+        ts_box = QGroupBox("Transition state / IRC")
+        ts_form = QFormLayout(ts_box)
+        mode_row = QHBoxLayout()
+        self.mode_edit = QLineEdit()
+        self.mode_edit.setPlaceholderText("End structure (POSCAR, CONTCAR, CIF) or OUTCAR of a frequency run")
+        self.mode_edit.setToolTip(
+            "The starting direction of a dimer or IRC run, written as POSCAR's velocity "
+            "block: towards an end structure (same atoms, POSCAR order), or along the "
+            "largest imaginary mode of an IBRION=5-8 OUTCAR."
+        )
+        mode_button = QPushButton("Browse...")
+        mode_button.clicked.connect(self._choose_mode_source)
+        mode_row.addWidget(self.mode_edit, 1)
+        mode_row.addWidget(mode_button)
+        ts_form.addRow("Mode source:", mode_row)
+        outer.addWidget(ts_box)
 
         extra_box = QGroupBox("Additional INCAR tags")
         extra_layout = QVBoxLayout(extra_box)
         self.extra_edit = QPlainTextEdit()
-        self.extra_edit.setPlaceholderText("LDAU = .TRUE.\nLDAUTYPE = 2")
+        self.extra_edit.setPlaceholderText("NBANDS = 48\nLASPH = .TRUE.")
         self.extra_edit.setMaximumHeight(110)
         extra_layout.addWidget(self.extra_edit)
         outer.addWidget(extra_box)
 
-        self.potcar_check = QCheckBox("Use the VASP recommended PAW set in the POTCAR hint")
-        outer.addWidget(self.potcar_check)
+        potcar_box = QGroupBox("POTCAR")
+        potcar_form = QFormLayout(potcar_box)
+        self.potcar_check = QCheckBox("Use the VASP recommended PAW set (Fe_pv, Ti_sv, ...)")
+        potcar_form.addRow("", self.potcar_check)
+        library_row = QHBoxLayout()
+        self.potcar_library_edit = QLineEdit()
+        self.potcar_library_edit.setPlaceholderText("Folder of your licensed potentials (optional)")
+        self.potcar_library_edit.setToolTip(
+            "Point at a folder holding <name>/POTCAR, or potpaw_PBE.64 / potpaw_LDA.64 sets "
+            "inside it. POTCAR is then assembled in POSCAR order, ENCUT is checked against "
+            "ENMAX and NELECT is written for a charged cell. Without it only a note on "
+            "assembling POTCAR is written."
+        )
+        library_button = QPushButton("Browse...")
+        library_button.clicked.connect(self._choose_potcar_library)
+        library_row.addWidget(self.potcar_library_edit, 1)
+        library_row.addWidget(library_button)
+        potcar_form.addRow("Library:", library_row)
+        outer.addWidget(potcar_box)
         outer.addStretch(1)
 
         for widget in (
@@ -238,17 +319,27 @@ class VaspInputDialog(QDialog):
             self.functional_combo,
             self.vdw_combo,
             self.smearing_combo,
+            self.spin_combo,
             self.prec_combo,
             self.algo_combo,
             self.lreal_combo,
         ):
             widget.currentTextChanged.connect(self.update_preview)
-        for widget in (self.encut_spin, self.ediffg_spin, self.sigma_spin, self.temp_spin, self.potim_spin):
+        for widget in (
+            self.encut_spin,
+            self.ediffg_spin,
+            self.sigma_spin,
+            self.temp_spin,
+            self.potim_spin,
+            self.pressure_spin,
+            self.gamma_spin,
+            self.gamma_l_spin,
+            self.pmass_spin,
+        ):
             widget.valueChanged.connect(self.update_preview)
         for widget in (self.nsw_spin, self.nelm_spin, self.ncore_spin):
             widget.valueChanged.connect(self.update_preview)
         for widget in (
-            self.spin_check,
             self.magmom_check,
             self.lwave_check,
             self.lcharg_check,
@@ -256,8 +347,152 @@ class VaspInputDialog(QDialog):
         ):
             widget.toggled.connect(self.update_preview)
         self.ediff_edit.textChanged.connect(self.update_preview)
+        self.potcar_library_edit.editingFinished.connect(self.update_preview)
+        self.mode_edit.editingFinished.connect(self.update_preview)
+        self.magmom_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
+        self.task_combo.textActivated.connect(self._task_picked)
+        self.functional_combo.textActivated.connect(self._task_picked)
         return tab
+
+    def _build_corrections_tab(self) -> QWidget:
+        tab = QWidget()
+        self._corrections_layout = outer = QVBoxLayout(tab)
+
+        ldau_box = QGroupBox("DFT+U (Dudarev, LDAUTYPE = 2)")
+        ldau_form = QFormLayout(ldau_box)
+        self.ldau_check = QCheckBox("Add a Hubbard U")
+        ldau_form.addRow("", self.ldau_check)
+        self.ldau_edit = QLineEdit()
+        self.ldau_edit.setPlaceholderText("Fe=4.0 Ni=6.2   (U - J in eV, per species)")
+        self.ldau_edit.setToolTip(
+            "Effective U per species. The shell follows the element: f for lanthanides "
+            "and actinides, d for transition metals, p otherwise. Species not listed "
+            "get no on-site term (LDAUL = -1). LMAXMIX is raised to 4 (d) or 6 (f)."
+        )
+        ldau_form.addRow("U values:", self.ldau_edit)
+        outer.addWidget(ldau_box)
+
+        dipole_box = QGroupBox("Dipole correction")
+        dipole_form = QFormLayout(dipole_box)
+        self.dipole_combo = QComboBox()
+        self.dipole_combo.addItems(writer.DIPOLE_MODES)
+        self.dipole_combo.setToolTip(
+            "Corrects the energy, potential and forces for the dipole of an asymmetric "
+            "slab or a polar molecule. DIPOL is set to the atoms' centre."
+        )
+        dipole_form.addRow("Mode:", self.dipole_combo)
+        outer.addWidget(dipole_box)
+
+        charge_box = QGroupBox("Charge")
+        charge_form = QFormLayout(charge_box)
+        self.charge_from_molecule_check = QCheckBox("Use the molecule's formal charge")
+        charge_form.addRow("", self.charge_from_molecule_check)
+        self.charge_spin = QSpinBox()
+        self.charge_spin.setRange(-50, 50)
+        self.charge_spin.setToolTip(
+            "Net charge of the cell. NELECT = POTCAR valence electrons - charge is written "
+            "when a POTCAR library is set."
+        )
+        charge_form.addRow("Net charge:", self.charge_spin)
+        outer.addWidget(charge_box)
+        outer.addStretch(1)
+
+        self.charge_from_molecule_check.toggled.connect(self._charge_source_changed)
+        self.charge_spin.valueChanged.connect(self.update_preview)
+
+        self.dipole_combo.currentTextChanged.connect(self.update_preview)
+
+        self.ldau_check.toggled.connect(self.update_preview)
+        self.ldau_edit.textChanged.connect(self.update_preview)
+        return tab
+
+    def _build_workflow_tab(self) -> QWidget:
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        box = QGroupBox("Multi-step workflow (one run script)")
+        form = QFormLayout(box)
+        self.wf_optimize_combo = QComboBox()
+        self.wf_optimize_combo.addItems(workflow.OPTIMIZE_CHOICES)
+        form.addRow("Relax first:", self.wf_optimize_combo)
+        self.wf_bands_check = QCheckBox("Band structure along the high-symmetry path")
+        form.addRow("After the SCF:", self.wf_bands_check)
+        self.wf_dos_check = QCheckBox("Density of states (tetrahedron)")
+        form.addRow("", self.wf_dos_check)
+        self.wf_dos_factor_spin = QSpinBox()
+        self.wf_dos_factor_spin.setRange(1, 8)
+        self.wf_dos_factor_spin.setPrefix("x")
+        self.wf_dos_factor_spin.setToolTip("The DOS mesh is the SCF mesh times this (c stays 1 for a slab).")
+        form.addRow("DOS mesh:", self.wf_dos_factor_spin)
+        outer.addWidget(box)
+
+        run_box = QGroupBox("Run script")
+        run_form = QFormLayout(run_box)
+        self.wf_np_spin = QSpinBox()
+        self.wf_np_spin.setRange(1, 100000)
+        self.wf_np_spin.setToolTip(
+            "MPI processes when neither NP nor the scheduler (SLURM_NTASKS, PBS_NP) sets them."
+        )
+        run_form.addRow("Default MPI processes:", self.wf_np_spin)
+        self.neb_images_spin = QSpinBox()
+        self.neb_images_spin.setRange(1, 64)
+        self.neb_images_spin.setToolTip(
+            "Images between the start and the end structure (mode source) for the NEB task; "
+            "the MPI process count must be a multiple of it."
+        )
+        run_form.addRow("NEB images:", self.neb_images_spin)
+        outer.addWidget(run_box)
+
+        hint = QLabel(
+            f"With any workflow step ticked, Save writes {workflow.SCRIPT}, one INCAR and "
+            "KPOINTS per step (INCAR.scf, KPOINTS.bands, ...), POSCAR and POTCAR. The script "
+            "runs each step in its own directory (01_relax, 02_scf, 03_bands, 04_dos), carrying "
+            "the relaxed structure and the SCF density forward. Submit it with Job Manager as "
+            "a Bash script, or run it with bash."
+        )
+        hint.setWordWrap(True)
+        outer.addWidget(hint)
+        outer.addStretch(1)
+
+        self.wf_optimize_combo.currentTextChanged.connect(self.update_preview)
+        for check in (self.wf_bands_check, self.wf_dos_check):
+            check.toggled.connect(self.update_preview)
+        for spin in (self.wf_dos_factor_spin, self.wf_np_spin, self.neb_images_spin):
+            spin.valueChanged.connect(self.update_preview)
+        return tab
+
+    def _choose_potcar_library(self) -> None:
+        start = self.potcar_library_edit.text() or ""
+        directory = QFileDialog.getExistingDirectory(self, "Choose the POTCAR library", start)
+        if directory:
+            self.potcar_library_edit.setText(directory)
+            self.update_preview()
+
+    def _choose_mode_source(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose the end structure or OUTCAR", self.mode_edit.text() or ""
+        )
+        if path:
+            self.mode_edit.setText(path)
+            self.update_preview()
+
+    def _charge_source_changed(self, from_molecule: bool) -> None:
+        self.charge_spin.setEnabled(not from_molecule)
+        self.update_preview()
+
+    def _task_picked(self, *_args) -> None:
+        """Pick the band path the task and functional need.
+
+        A band structure gets the line-mode path, or for a hybrid functional the
+        mesh with zero-weight path points; leaving the band task drops either.
+        """
+        band = self.task_combo.currentText() == "Band structure (non-SCF)"
+        paths = (writer.LINE_MODE, writer.ZERO_WEIGHT)
+        if band:
+            hybrid = self.functional_combo.currentText() in writer.HYBRIDS
+            self.kmode_combo.setCurrentText(writer.ZERO_WEIGHT if hybrid else writer.LINE_MODE)
+        elif self.kmode_combo.currentText() in paths:
+            self.kmode_combo.setCurrentText(writer.KPOINT_MODES[1])
 
     def _build_kpoints_tab(self) -> QWidget:
         tab = QWidget()
@@ -299,6 +534,17 @@ class VaspInputDialog(QDialog):
             "VASP's KSPACING and pymatgen include 2\u03c0, so their 0.2 is about 0.032 here."
         )
         form.addRow("Automatic spacing:", self.kspacing_spin)
+
+        self.kpath_spin = QSpinBox()
+        self.kpath_spin.setRange(2, 1000)
+        self.kpath_spin.setToolTip(
+            "Points per leg of the high-symmetry path (line-mode KPOINTS). The path is "
+            "chosen from the cell's lattice (Setyawan-Curtarolo)."
+        )
+        form.addRow("Points per path leg:", self.kpath_spin)
+        self.kpath_label = QLabel("")
+        self.kpath_label.setWordWrap(True)
+        form.addRow("Band path:", self.kpath_label)
         outer.addWidget(box)
 
         hint = QLabel(
@@ -314,6 +560,7 @@ class VaspInputDialog(QDialog):
         for spin in self.kmesh_spins + self.kshift_spins:
             spin.valueChanged.connect(self.update_preview)
         self.kspacing_spin.valueChanged.connect(self.update_preview)
+        self.kpath_spin.valueChanged.connect(self.update_preview)
         return tab
 
     # -- drag and drop ----------------------------------------------------
@@ -354,7 +601,16 @@ class VaspInputDialog(QDialog):
             self.vdw_combo.setCurrentText(settings.get("vdw", writer.VDW_OPTIONS[0]))
             self.smearing_combo.setCurrentText(settings.get("smearing", writer.SMEARING[0]))
             self.sigma_spin.setValue(float(settings.get("sigma", 0.05)))
-            self.spin_check.setChecked(bool(settings.get("ispin")))
+            self.spin_combo.setCurrentText(writer.spin_mode(settings))
+            self.magmom_edit.setText(str(settings.get("magmom_species", "") or ""))
+            self.ldau_check.setChecked(bool(settings.get("ldau")))
+            self.dipole_combo.setCurrentText(settings.get("dipole", writer.DIPOLE_MODES[0]))
+            self.potcar_library_edit.setText(str(settings.get("potcar_library", "") or ""))
+            from_molecule = bool(settings.get("charge_from_molecule", True))
+            self.charge_from_molecule_check.setChecked(from_molecule)
+            self.charge_spin.setEnabled(not from_molecule)
+            self.charge_spin.setValue(int(settings.get("net_charge", 0) or 0))
+            self.ldau_edit.setText(str(settings.get("ldau_values", "") or ""))
             self.magmom_check.setChecked(bool(settings.get("magmom_auto", True)))
             self.prec_combo.setCurrentText(settings.get("prec", "Accurate"))
             self.algo_combo.setCurrentText(settings.get("algo", "Normal"))
@@ -365,6 +621,18 @@ class VaspInputDialog(QDialog):
             self.lcharg_check.setChecked(bool(settings.get("lcharg", True)))
             self.temp_spin.setValue(float(settings.get("temperature", 300.0)))
             self.potim_spin.setValue(float(settings.get("potim", 1.0)))
+            self.pressure_spin.setValue(float(settings.get("pressure", 0.0)))
+            self.gamma_spin.setValue(float(settings.get("langevin_gamma", 10.0)))
+            self.gamma_l_spin.setValue(float(settings.get("langevin_gamma_l", 10.0)))
+            self.pmass_spin.setValue(float(settings.get("pmass", 1000.0)))
+            self.mode_edit.setText(str(settings.get("mode_source", "") or ""))
+            wf = workflow.options(settings)
+            self.wf_optimize_combo.setCurrentText(wf["wf_optimize"])
+            self.wf_bands_check.setChecked(bool(wf["wf_bands"]))
+            self.wf_dos_check.setChecked(bool(wf["wf_dos"]))
+            self.wf_dos_factor_spin.setValue(int(wf["wf_dos_factor"]))
+            self.wf_np_spin.setValue(int(wf["wf_np"]))
+            self.neb_images_spin.setValue(int(wf["neb_images"]))
             self.extra_edit.setPlainText(str(settings.get("extra_incar", "") or ""))
             self.potcar_check.setChecked(bool(settings.get("recommended_potcar", True)))
             self.kmode_combo.setCurrentText(settings.get("kpoint_mode", writer.KPOINT_MODES[1]))
@@ -373,6 +641,7 @@ class VaspInputDialog(QDialog):
             for spin, value in zip(self.kshift_spins, settings.get("kshift", [0.0, 0.0, 0.0])):
                 spin.setValue(float(value))
             self.kspacing_spin.setValue(float(settings.get("kspacing", 0.03)))
+            self.kpath_spin.setValue(int(settings.get("kpath_points", 40) or 40))
             self.structure_panel.apply_settings(settings)
         finally:
             self._updating = False
@@ -397,7 +666,16 @@ class VaspInputDialog(QDialog):
             "vdw": self.vdw_combo.currentText(),
             "smearing": self.smearing_combo.currentText(),
             "sigma": self.sigma_spin.value(),
-            "ispin": self.spin_check.isChecked(),
+            "spin_mode": self.spin_combo.currentText(),
+            # Kept for older readers of the saved settings.
+            "ispin": self.spin_combo.currentText() != writer.SPIN_MODES[0],
+            "magmom_species": self.magmom_edit.text(),
+            "ldau": self.ldau_check.isChecked(),
+            "dipole": self.dipole_combo.currentText(),
+            "potcar_library": self.potcar_library_edit.text().strip(),
+            "charge_from_molecule": self.charge_from_molecule_check.isChecked(),
+            "net_charge": self.charge_spin.value(),
+            "ldau_values": self.ldau_edit.text(),
             "magmom_auto": self.magmom_check.isChecked(),
             "prec": self.prec_combo.currentText(),
             "algo": self.algo_combo.currentText(),
@@ -408,12 +686,24 @@ class VaspInputDialog(QDialog):
             "lcharg": self.lcharg_check.isChecked(),
             "temperature": self.temp_spin.value(),
             "potim": self.potim_spin.value(),
+            "pressure": self.pressure_spin.value(),
+            "langevin_gamma": self.gamma_spin.value(),
+            "langevin_gamma_l": self.gamma_l_spin.value(),
+            "pmass": self.pmass_spin.value(),
+            "mode_source": self.mode_edit.text().strip(),
+            "wf_optimize": self.wf_optimize_combo.currentText(),
+            "wf_bands": self.wf_bands_check.isChecked(),
+            "wf_dos": self.wf_dos_check.isChecked(),
+            "wf_dos_factor": self.wf_dos_factor_spin.value(),
+            "wf_np": self.wf_np_spin.value(),
+            "neb_images": self.neb_images_spin.value(),
             "extra_incar": self.extra_edit.toPlainText(),
             "recommended_potcar": self.potcar_check.isChecked(),
             "kpoint_mode": self.kmode_combo.currentText(),
             "kmesh": [spin.value() for spin in self.kmesh_spins],
             "kshift": [spin.value() for spin in self.kshift_spins],
             "kspacing": self.kspacing_spin.value(),
+            "kpath_points": self.kpath_spin.value(),
         }
         settings.update(self.structure_panel.read_settings())
         return settings
@@ -451,17 +741,49 @@ class VaspInputDialog(QDialog):
             return
 
         self._net_charge = self._molecule_charge()
+        settings = self._build_settings(settings)
+        self.persistent_settings.update(settings)
         self.structure_panel.refresh_summary(self._cell)
+        self._refresh_kpath_label()
+        self.task_combo.setEnabled(not workflow.is_workflow(settings))
         try:
-            preview = writer.build_preview(self._cell, settings)
-        except ValueError as exc:
+            preview = workflow.preview(workflow.build_files(self._cell, settings))
+        except (ValueError, OSError) as exc:
             self.preview.setPlainText(f"! Invalid input: {exc}")
             self._show_warnings([])
             self.save_button.setEnabled(False)
             return
         self.preview.setPlainText(preview)
-        self._show_warnings(writer.validate(self._cell, settings, net_charge=self._net_charge))
+        self._show_warnings(
+            workflow.warnings(self._cell, settings)
+            + writer.validate(self._cell, workflow.validation_settings(settings))
+        )
         self.save_button.setEnabled(True)
+
+    def _build_settings(self, settings: Optional[dict] = None) -> dict:
+        """The settings to write with: the molecule's charge filled in when asked for."""
+        settings = dict(settings if settings is not None else self.read_settings())
+        if settings.get("charge_from_molecule", True):
+            settings["net_charge"] = self._net_charge
+            if self.charge_spin.value() != self._net_charge:
+                self.charge_spin.blockSignals(True)
+                self.charge_spin.setValue(self._net_charge)
+                self.charge_spin.blockSignals(False)
+        return settings
+
+    def _files(self) -> dict:
+        """Every file the dialog would write now, in writing order (ValueError when invalid)."""
+        return workflow.build_files(self._cell, self._build_settings())
+
+    def _refresh_kpath_label(self) -> None:
+        if self._cell is None:
+            self.kpath_label.setText("")
+            return
+        path = kpath.path_for(self._cell)
+        text = f"{path.lattice}: {path.text()}"
+        if not path.standard:
+            text += " (generic)"
+        self.kpath_label.setText(text)
 
     def _molecule_charge(self) -> int:
         """Net formal charge of the molecule, for the charged-cell warning."""
@@ -493,11 +815,12 @@ class VaspInputDialog(QDialog):
         """True when the last written files still hold what the dialog would write."""
         if not self._saved_directory or self._cell is None:
             return False
-        if not all(os.path.isfile(os.path.join(self._saved_directory, n)) for n in _FILE_ORDER):
+        saved = self._saved_files or {}
+        if not all(os.path.isfile(os.path.join(self._saved_directory, n)) for n in saved):
             return False
         try:
-            return writer.build_all(self._cell, self.read_settings()) == self._saved_files
-        except ValueError:
+            return self._files() == saved
+        except (ValueError, OSError):
             return False
 
     def submit_to_cluster(self) -> None:
@@ -508,8 +831,9 @@ class VaspInputDialog(QDialog):
             directory = self._write_files(announce=False)
         if directory is None:
             return  # nothing valid to write, or the save was cancelled
-        # VASP reads its inputs from the working directory; INCAR goes first.
-        paths = [os.path.join(directory, name) for name in _FILE_ORDER]
+        # INCAR goes first for a single run; for a workflow or NEB the run script
+        # does, so Job Manager offers to run it with bash.
+        paths = [os.path.join(directory, name) for name in self._saved_files or {}]
         name = os.path.basename(os.path.normpath(directory))
         if not cluster_link.submit_to_cluster(self.parent(), paths, name=name):
             QMessageBox.warning(
@@ -527,15 +851,15 @@ class VaspInputDialog(QDialog):
             QMessageBox.warning(self, "VASP Input Generator", "There is no valid structure to write.")
             return None
         try:
-            files = writer.build_all(self._cell, self.read_settings())
-        except ValueError as exc:
+            files = self._files()
+        except (ValueError, OSError) as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return None
         directory = QFileDialog.getExistingDirectory(self, "Choose an output directory")
         if not directory:
             return None
 
-        existing = [name for name in _FILE_ORDER if os.path.exists(os.path.join(directory, name))]
+        existing = [name for name in files if os.path.exists(os.path.join(directory, name))]
         if existing:
             answer = QMessageBox.question(
                 self,
@@ -546,9 +870,11 @@ class VaspInputDialog(QDialog):
                 return None
 
         try:
-            for name in _FILE_ORDER:
-                with open(os.path.join(directory, name), "w", encoding="utf-8", newline="\n") as handle:
-                    handle.write(files[name])
+            for name, text in files.items():
+                # POTCAR is copied as it is: its own line endings, not rewritten.
+                newline = "" if name == "POTCAR" else "\n"
+                with open(os.path.join(directory, name), "w", encoding="utf-8", newline=newline) as handle:
+                    handle.write(text)
         except OSError as exc:
             QMessageBox.critical(self, "VASP Input Generator", f"Could not write the files:\n{exc}")
             return None
@@ -557,6 +883,6 @@ class VaspInputDialog(QDialog):
         self._saved_files = dict(files)
         if announce:
             QMessageBox.information(
-                self, "VASP Input Generator", f"Wrote {', '.join(_FILE_ORDER)} to\n{directory}"
+                self, "VASP Input Generator", f"Wrote {', '.join(files)} to\n{directory}"
             )
         return directory

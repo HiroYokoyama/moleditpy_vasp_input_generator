@@ -206,3 +206,22 @@ class TestSubmitButton:
         assert len(boxes["warning"]) == 1 and dlg.isVisible()
         dlg.close()
         dlg.deleteLater()
+
+
+def test_workflow_is_submitted_script_first(qapp, monkeypatch, tmp_path, boxes):
+    module, calls = _job_manager()
+    mw = _main_window(module)
+    dlg = _dialog(mw)
+    dlg.kmode_combo.setCurrentText("Gamma-only")
+    dlg.wf_optimize_combo.setCurrentText("Relax ions")
+    assert not dlg.task_combo.isEnabled()
+    assert "run_vasp.sh" in dlg.preview.toPlainText()
+    _save_to(monkeypatch, tmp_path)
+    dlg.submit_to_cluster()
+    paths, _name = calls[0]
+    names = [os.path.basename(path) for path in paths]
+    assert names[0] == "run_vasp.sh"
+    assert {"INCAR.relax", "INCAR.scf", "POSCAR"} <= set(names)
+    assert all(os.path.isfile(path) for path in paths)
+    dlg.wf_optimize_combo.setCurrentText("None")
+    assert dlg.task_combo.isEnabled()
