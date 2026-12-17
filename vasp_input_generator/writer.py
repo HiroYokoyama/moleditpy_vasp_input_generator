@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import potentials
+from . import kpath, potentials
 from .cell_model import (
     Cell,
     group_by_species,
@@ -35,7 +35,15 @@ SMEARING = (
     "Tetrahedron + Blochl (ISMEAR=-5)",
 )
 
-KPOINT_MODES = ("Gamma-only", "Gamma-centred mesh", "Monkhorst-Pack mesh", "Automatic (spacing)")
+LINE_MODE = "Line-mode (band path)"
+
+KPOINT_MODES = (
+    "Gamma-only",
+    "Gamma-centred mesh",
+    "Monkhorst-Pack mesh",
+    "Automatic (spacing)",
+    LINE_MODE,
+)
 
 COORD_MODES = ("Direct (fractional)", "Cartesian")
 
@@ -67,6 +75,7 @@ def default_settings() -> Dict:
         "kmesh": [4, 4, 4],
         "kshift": [0.0, 0.0, 0.0],
         "kspacing": 0.03,
+        "kpath_points": 40,
         "coord_mode": COORD_MODES[0],
         "selective_dynamics": False,
         "frozen_indices": [],
@@ -354,6 +363,8 @@ def _effective_ismear(settings: Dict) -> int:
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
     ismear = _effective_ismear(settings)
     mesh = _effective_mesh(cell, settings)
+    if ismear in (-4, -5, -14, -15) and settings.get("kpoint_mode") == LINE_MODE:
+        return [f"The tetrahedron method (ISMEAR={ismear}) cannot be used with a line-mode k-path; use Gaussian smearing for a band structure."]
     if ismear in (-4, -5, -14, -15) and mesh[0] * mesh[1] * mesh[2] < 4:
         return [f"The tetrahedron method (ISMEAR={ismear}) requires at least 4 k-points; choose a larger mesh or Gaussian smearing."]
     return []
@@ -368,6 +379,10 @@ def build_kpoints(cell: Cell, settings: Optional[Dict] = None) -> str:
     settings = {**default_settings(), **(settings or {})}
     mode = settings.get("kpoint_mode", KPOINT_MODES[1])
 
+    if mode == LINE_MODE:
+        return kpath.line_mode_kpoints(
+            cell, kpath.path_for(cell), int(settings.get("kpath_points", 40) or 40)
+        )
     if mode == "Gamma-only":
         mesh, shift, centring = (1, 1, 1), (0.0, 0.0, 0.0), "Gamma"
     elif mode == "Automatic (spacing)":
@@ -491,11 +506,27 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
     task = settings.get("task", TASKS[0])
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:
         messages.append("A relaxation with NSW=0 performs a single point calculation only.")
+    line_mode = settings.get("kpoint_mode") == LINE_MODE
     if task == "Band structure (non-SCF)":
-        messages.append(
-            "ICHARG=11 reads CHGCAR from a previous SCF run — copy it in, and replace the "
-            "automatic mesh with an explicit k-path for the band structure."
-        )
+        if line_mode:
+            messages.append("ICHARG=11 reads CHGCAR from a previous SCF run — copy it in first.")
+        else:
+            messages.append(
+                "ICHARG=11 reads CHGCAR from a previous SCF run — copy it in, and choose the "
+                "line-mode k-path on the K-points tab for the band structure."
+            )
+    if line_mode:
+        if task != "Band structure (non-SCF)":
+            messages.append(
+                "A line-mode k-path only samples the band path; use it for a non-SCF band "
+                "structure, not for an SCF, relaxation or MD run."
+            )
+        path = kpath.path_for(cell)
+        if not path.standard:
+            messages.append(
+                f"No textbook path is known for this {path.lattice} cell; a generic path "
+                "through the zone-face centres is written instead."
+            )
 
     if float(settings.get("encut", 520.0)) < 300.0:
         messages.append(
@@ -541,7 +572,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
 
 def _effective_mesh(cell: Cell, settings: Dict) -> Tuple[int, int, int]:
     mode = settings.get("kpoint_mode", KPOINT_MODES[1])
-    if mode == "Gamma-only":
+    if mode in ("Gamma-only", LINE_MODE):
         return (1, 1, 1)
     if mode == "Automatic (spacing)":
         return kpoint_mesh_from_density(cell, float(settings.get("kspacing", 0.03)))

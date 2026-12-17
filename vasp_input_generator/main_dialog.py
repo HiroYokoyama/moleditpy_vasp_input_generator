@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
-from . import cluster_link, writer
+from . import cluster_link, kpath, writer
 from .cell_model import molecule_charge_and_multiplicity
 from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
 
@@ -257,7 +257,15 @@ class VaspInputDialog(QDialog):
             widget.toggled.connect(self.update_preview)
         self.ediff_edit.textChanged.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
+        self.task_combo.textActivated.connect(self._task_picked)
         return tab
+
+    def _task_picked(self, task: str) -> None:
+        """Switch to the line-mode path when the user picks a band structure run."""
+        if task == "Band structure (non-SCF)":
+            self.kmode_combo.setCurrentText(writer.LINE_MODE)
+        elif self.kmode_combo.currentText() == writer.LINE_MODE:
+            self.kmode_combo.setCurrentText(writer.KPOINT_MODES[1])
 
     def _build_kpoints_tab(self) -> QWidget:
         tab = QWidget()
@@ -299,6 +307,17 @@ class VaspInputDialog(QDialog):
             "VASP's KSPACING and pymatgen include 2\u03c0, so their 0.2 is about 0.032 here."
         )
         form.addRow("Automatic spacing:", self.kspacing_spin)
+
+        self.kpath_spin = QSpinBox()
+        self.kpath_spin.setRange(2, 1000)
+        self.kpath_spin.setToolTip(
+            "Points per leg of the high-symmetry path (line-mode KPOINTS). The path is "
+            "chosen from the cell's lattice (Setyawan-Curtarolo)."
+        )
+        form.addRow("Points per path leg:", self.kpath_spin)
+        self.kpath_label = QLabel("")
+        self.kpath_label.setWordWrap(True)
+        form.addRow("Band path:", self.kpath_label)
         outer.addWidget(box)
 
         hint = QLabel(
@@ -314,6 +333,7 @@ class VaspInputDialog(QDialog):
         for spin in self.kmesh_spins + self.kshift_spins:
             spin.valueChanged.connect(self.update_preview)
         self.kspacing_spin.valueChanged.connect(self.update_preview)
+        self.kpath_spin.valueChanged.connect(self.update_preview)
         return tab
 
     # -- drag and drop ----------------------------------------------------
@@ -373,6 +393,7 @@ class VaspInputDialog(QDialog):
             for spin, value in zip(self.kshift_spins, settings.get("kshift", [0.0, 0.0, 0.0])):
                 spin.setValue(float(value))
             self.kspacing_spin.setValue(float(settings.get("kspacing", 0.03)))
+            self.kpath_spin.setValue(int(settings.get("kpath_points", 40) or 40))
             self.structure_panel.apply_settings(settings)
         finally:
             self._updating = False
@@ -414,6 +435,7 @@ class VaspInputDialog(QDialog):
             "kmesh": [spin.value() for spin in self.kmesh_spins],
             "kshift": [spin.value() for spin in self.kshift_spins],
             "kspacing": self.kspacing_spin.value(),
+            "kpath_points": self.kpath_spin.value(),
         }
         settings.update(self.structure_panel.read_settings())
         return settings
@@ -452,6 +474,7 @@ class VaspInputDialog(QDialog):
 
         self._net_charge = self._molecule_charge()
         self.structure_panel.refresh_summary(self._cell)
+        self._refresh_kpath_label()
         try:
             preview = writer.build_preview(self._cell, settings)
         except ValueError as exc:
@@ -462,6 +485,16 @@ class VaspInputDialog(QDialog):
         self.preview.setPlainText(preview)
         self._show_warnings(writer.validate(self._cell, settings, net_charge=self._net_charge))
         self.save_button.setEnabled(True)
+
+    def _refresh_kpath_label(self) -> None:
+        if self._cell is None:
+            self.kpath_label.setText("")
+            return
+        path = kpath.path_for(self._cell)
+        text = f"{path.lattice}: {path.text()}"
+        if not path.standard:
+            text += " (generic)"
+        self.kpath_label.setText(text)
 
     def _molecule_charge(self) -> int:
         """Net formal charge of the molecule, for the charged-cell warning."""
