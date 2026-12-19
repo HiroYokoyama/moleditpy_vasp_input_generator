@@ -10,6 +10,13 @@ a CIF file, or the CIF Viewer panel. Entry point
 `vasp_input_generator/__init__.py`, dialog in `main_dialog.py`, all text
 generation in `writer.py` (POTCAR naming in `potentials.py`).
 
+Other modules: `kpath.py` (Setyawan–Curtarolo high-symmetry paths for
+line-mode KPOINTS), `modes.py` (second structures and vibrational modes that
+seed dimer, IRC and NEB runs, written as the POSCAR velocity block),
+`workflow.py` (multi-step workflows and NEB bands: every input written flat
+beside one run script) and `cluster_link.py` (optional hand-off to the Job Manager plugin, found through the
+host's plugin list rather than imported; without it the button is not shown).
+
 ## Shared modules — do NOT edit them here
 
 `cell_model.py`, `elements.py`, `cell_preview.py`, `structure_panel.py` in
