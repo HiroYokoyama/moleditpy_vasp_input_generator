@@ -5,7 +5,9 @@ OUTCAR excerpts are synthetic, in the layout VASP 6.5.1 and its forum show.
 """
 
 import os
+import subprocess
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -17,7 +19,7 @@ from vasp_input_generator import modes, workflow, writer  # noqa: E402
 
 from test_kpath import _si  # noqa: E402
 from test_tasks import NH3, REAL, _nh3_cell, _write_end  # noqa: E402
-from test_workflow import FULL, _run, needs_bash  # noqa: E402
+from test_workflow import BASH, FULL, _run, needs_bash  # noqa: E402
 from test_writer import incar_tags  # noqa: E402
 
 DIMER = "Transition state (improved dimer)"
@@ -110,6 +112,29 @@ def test_an_scf_that_did_not_converge_stops_the_workflow(tmp_path, step):
 
 
 @needs_bash
+@pytest.mark.parametrize(
+    "lines,converged",
+    [
+        (["aborting loop because EDIFF is reached"], True),
+        (["aborting loop EDIFF was not reached (unconverged)", "aborting loop because EDIFF is reached"], True),
+        (["aborting loop because EDIFF is reached", "aborting loop EDIFF was not reached (unconverged)"], False),
+        (["aborting loop because hard stop was set"], False),
+        # grep takes a file with a NUL byte for a binary one and prints no line of it
+        (["\0", "aborting loop EDIFF was not reached (unconverged)"], False),
+    ],
+)
+def test_the_last_electronic_loop_decides(tmp_path, lines, converged):
+    text = "".join(f"-------- {line}  --------\n" for line in lines) + " General timing\n"
+    (tmp_path / "OUTCAR").write_text(text, encoding="utf-8", newline="\n")
+    script = workflow.build_files(_si(), FULL)[workflow.SCRIPT]
+    start = script.index("scf_converged() {")
+    function = script[start:script.index("\n}", start) + 2]
+    (tmp_path / "check.sh").write_text(f"set -eu\n{function}\nscf_converged .\n", encoding="utf-8", newline="\n")
+    result = subprocess.run([BASH, "check.sh"], cwd=tmp_path, capture_output=True, text=True)
+    assert (result.returncode == 0) is converged, result.stderr
+
+
+@needs_bash
 def test_unconverged_bands_do_not_cost_the_dos_but_are_reported(tmp_path):
     result = _run(tmp_path, workflow.build_files(_si(), FULL), {"SCF_UNCONVERGED": "03_bands"})
     assert result.returncode != 0
@@ -172,6 +197,16 @@ def test_the_relaxation_step_brings_its_own_warnings_once():
     assert any("NSW=0" in note for note in ions) and not any("Pulay" in note for note in ions)
 
 
+def test_pbe0_bands_step_names_hfrcut():
+    def noted(**settings):
+        return any("HFRCUT = -1" in note for note in workflow.warnings(_si(), settings))
+
+    assert noted(functional=writer.PBE0, wf_bands=True)
+    assert not noted(functional=writer.PBE0, wf_dos=True)
+    assert not noted(functional=writer.HSE06, wf_bands=True)
+    assert not noted(functional=writer.PBE0, wf_bands=True, extra_incar="HFRCUT = -1")
+
+
 def test_folded_bands_are_pointed_out():
     centred = _cell(np.eye(3) * 2.87, [("Fe", (0, 0, 0)), ("Fe", (0.5, 0.5, 0.5))])
     notes = workflow.warnings(centred, {"wf_bands": True})
@@ -230,6 +265,20 @@ def test_an_unconverged_end_point_stops_the_band(tmp_path):
     work.mkdir()
     result = _run(work, files, {"IMAGES_EXPECTED": "3", "SCF_UNCONVERGED": "04"})
     assert result.returncode != 0 and "end point 04" in result.stderr
+
+
+def test_images_keep_every_other_field_of_the_cell():
+    cell = _nh3_cell()
+    atoms = tuple(replace(atom, occupancy=0.5, source_index=i) for i, atom in enumerate(cell.atoms))
+    cell = replace(cell, atoms=atoms, space_group="P 1", source="manual")
+    fract = [np.asarray(atom.fract) + 0.01 for atom in cm.sorted_by_species(cell)[0]]
+    moved = workflow._with_fract(cell, fract)
+    for name in cell.__dataclass_fields__:
+        if name not in ("lattice", "atoms"):
+            assert getattr(moved, name) == getattr(cell, name)
+    assert [atom.source_index for atom in moved.atoms] == [a.source_index for a in cm.sorted_by_species(cell)[0]]
+    assert {atom.occupancy for atom in moved.atoms} == {0.5}
+    assert moved.atoms[0].cart == pytest.approx(fract[0] @ np.asarray(cell.lattice))
 
 
 def test_the_end_point_incar_is_the_band_without_its_images(tmp_path):

@@ -160,6 +160,12 @@ def _frozen_rows(poscar):
     return [number for number, row in enumerate(rows) if row.split()[3:6] == ["F", "F", "F"]]
 
 
+def _settle(qapp):
+    """Let the refresh that waits for the host's own work run."""
+    for _ in range(5):
+        qapp.processEvents()
+
+
 def _activate(dlg):
     dlg.show()
     QApplication.sendEvent(dlg, QEvent(QEvent.Type.WindowActivate))
@@ -288,7 +294,7 @@ def test_another_project_replaces_the_molecule_of_an_open_dialog(host, qapp):
     # Saved after a preview, so its molecule carries the preview's mark.
     nitrogen = _preview_of((["N", "N"], [[0, 0, 0], [1.1, 0, 0]]))
     _load_project(host, {"title": "project B"}, nitrogen)
-    qapp.processEvents()
+    _settle(qapp)
     assert "project B" in dlg.preview.toPlainText()
     assert "! N1" in dlg.preview.toPlainText()
     assert host.modified == before
@@ -299,7 +305,7 @@ def test_a_cleared_document_leaves_no_molecule_to_write(host, qapp):
     dlg.encut_spin.setValue(430.0)
     host.current_molecule = None
     host.reset_handlers[0]()
-    qapp.processEvents()
+    _settle(qapp)
     assert not dlg.save_button.isEnabled()
     assert dlg.encut_spin.value() == 430.0
 
@@ -334,7 +340,7 @@ def test_closing_right_after_a_load_is_safe(host, qapp, monkeypatch):
     dlg.close()
     rebuilt = []
     monkeypatch.setattr(dlg, "_refresh", lambda: rebuilt.append(1))
-    qapp.processEvents()
+    _settle(qapp)
     assert rebuilt == []
 
 
@@ -443,7 +449,7 @@ def test_frozen_atoms_survive_a_load_into_an_open_dialog(host, qapp):
     dlg = _open(host)
     host.get_selected_atom_indices = lambda: []
     _load_project(host, {"selective_dynamics": True, "frozen_indices": [1]}, _Mol(*WATER))
-    qapp.processEvents()
+    _settle(qapp)
     assert dlg.persistent_settings["frozen_indices"] == [1]
 
 
@@ -527,6 +533,16 @@ def test_a_band_run_is_submitted_with_its_chgcar(open_dialog, editor, tmp_path, 
 
 
 # -- values typed into the dialog ---------------------------------------------
+
+
+@pytest.mark.parametrize("functional", writer.META_GGAS)
+def test_a_meta_gga_band_task_picks_the_zero_weight_path(open_dialog, editor, functional):
+    dlg = open_dialog(editor)
+    dlg.functional_combo.setCurrentText(functional)
+    dlg.task_combo.setCurrentText("Band structure (non-SCF)")
+    dlg._task_picked()
+    assert dlg.kmode_combo.currentText() == writer.ZERO_WEIGHT
+    assert dlg.save_button.isEnabled()
 
 
 @pytest.mark.parametrize("text, value", (("1D-5", 1e-5), ("1.0d-07", 1e-7), (" 1E-4 ", 1e-4), (".00001", 1e-5)))

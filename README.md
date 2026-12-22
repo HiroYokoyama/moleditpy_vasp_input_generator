@@ -84,7 +84,21 @@ Pick a structure source on the *Structure* tab, set up the run on *Calculation*,
 *Corrections* and *K-points*, optionally chain steps on *Workflow*, check the
 *Preview* tab, then **Save Files...** to write `POSCAR`, `INCAR`, `KPOINTS`,
 `POTCAR` (with a library) and `POTCAR.readme` into a directory of your choice.
-A workflow or NEB run writes `run_vasp.sh` with one INCAR and KPOINTS per step.
+A workflow or NEB run writes `run_vasp.sh` with its input files: one INCAR and
+KPOINTS per step for a workflow, one POSCAR per image for an NEB band.
+
+About the run script:
+
+- It stops at a run that fails or does not converge, because the next step would
+  build on it. `ALLOW_UNCONVERGED=1 bash run_vasp.sh` goes on with a warning.
+- Running it again starts every step from the files beside the script. To
+  continue a relaxation, copy `01_relax/CONTCAR` to `POSCAR` first.
+- An NEB run first computes the two end points as single points
+  (`INCAR.endpoint`), because VASP does not and the barrier needs their energies.
+  `ENDPOINTS=0 bash run_vasp.sh` skips them when their finished runs are in the
+  first and the last image folder already.
+- Hybrid and meta-GGA bands are self-consistent runs with the path as
+  zero-weight points: their density cannot be read from the SCF with ICHARG = 11.
 
 ## Shared modules
 

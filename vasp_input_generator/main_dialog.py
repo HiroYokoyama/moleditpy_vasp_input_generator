@@ -555,14 +555,14 @@ class VaspInputDialog(QDialog):
     def _task_picked(self, *_args) -> None:
         """Pick the band path the task and functional need.
 
-        A band structure gets the line-mode path, or for a hybrid functional the
+        A band structure gets the line-mode path, or for a hybrid or meta-GGA the
         mesh with zero-weight path points; leaving the band task drops either.
         """
         band = self.task_combo.currentText() == "Band structure (non-SCF)"
         paths = (writer.LINE_MODE, writer.ZERO_WEIGHT)
         if band:
-            hybrid = self.functional_combo.currentText() in writer.HYBRIDS
-            self.kmode_combo.setCurrentText(writer.ZERO_WEIGHT if hybrid else writer.LINE_MODE)
+            own_scf = writer.needs_scf_bands({"functional": self.functional_combo.currentText()})
+            self.kmode_combo.setCurrentText(writer.ZERO_WEIGHT if own_scf else writer.LINE_MODE)
         elif self.kmode_combo.currentText() in paths:
             self.kmode_combo.setCurrentText(writer.KPOINT_MODES[1])
 

@@ -7,6 +7,7 @@ VASP run and no licensed POTCAR data is involved.
 import os
 import sys
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -188,6 +189,22 @@ def test_a_radical_without_spin_is_flagged():
         assert not _said(_molecule(), "unpaired", **quiet, **settings)
     assert "ISPIN" not in _tags(molecule_multiplicity=2)
     assert writer.default_settings()["molecule_multiplicity"] == 1
+
+
+def test_the_bare_atoms_of_a_recorded_crystal_are_no_radicals():
+    """RDKit gives unbonded atoms radical electrons when a host sanitises the molecule."""
+    crystal = replace(_si(), source="molecule_cell")
+    assert not _said(crystal, "unpaired", molecule_multiplicity=9)
+    assert _said(replace(_molecule(), source="manual"), "unpaired", molecule_multiplicity=2)
+
+
+def test_no_message_has_an_em_dash():
+    for cell in (_molecule(), _slab(), _iron(), cm.parse_cif(CUBIC_CIF)):
+        for task in writer.TASKS:
+            for mode in writer.KPOINT_MODES:
+                settings = {"task": task, "kpoint_mode": mode, "encut": 250.0, "net_charge": 1,
+                            "smearing": writer.SMEARING[1], "selective_dynamics": True, "frozen_indices": [0]}
+                assert not _said(cell, "\u2014", **settings)
 
 
 def test_spin_runs_ask_for_the_moments_per_atom():

@@ -36,7 +36,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from . import kpath, modes, potentials, writer
-from .cell_model import Cell, CellAtom, looks_like_slab, sorted_by_species
+from .cell_model import Cell, looks_like_slab, sorted_by_species
 
 OPTIMIZE_CHOICES = ("None", "Relax ions", "Relax ions + cell")
 NEB_TASK = writer.NEB_TASK
@@ -186,12 +186,14 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             "Hybrid and meta-GGA bands and DOS are self-consistent runs of their own (the density "
             "cannot be fixed), so each costs about as much as the SCF."
         )
-    if opts["wf_dos"] and writer.is_hybrid(settings) and "ISMEAR" not in writer._extra_tags(
-        str(settings.get("extra_incar") or "")
-    ):
+    typed = writer._extra_tags(str(settings.get("extra_incar") or ""))
+    if opts["wf_bands"] and settings["functional"] == writer.PBE0 and "HFRCUT" not in typed:
+        notes.append(writer.PBE0_BANDS_NOTE + ", which every step then uses.")
+    if opts["wf_dos"] and writer.is_hybrid(settings) and "ISMEAR" not in typed:
         notes.append(
             f"The hybrid DOS is written with Gaussian smearing (SIGMA = {float(settings['sigma']):g} "
-            "eV broadens the peaks): the tetrahedron method tends not to converge with ALGO = Damped."
+            "eV broadens the peaks): the tetrahedron method tends not to converge with the algorithms "
+            "used for hybrids."
         )
     return notes
 
@@ -378,7 +380,8 @@ _FUNCTIONS = [
     "# scf_converged <directory>: VASP also ends normally when the electronic loop gives up",
     "# at NELM steps; the last loop is the one whose energy and density are used.",
     "scf_converged() {",
-    '    ! grep "aborting loop" "$1/OUTCAR" | tail -n 1 | grep -Eq "EDIFF was not reached|hard stop"',
+    "    awk '/aborting loop/ { last = $0 }",
+    "         END { exit (last ~ /EDIFF was not reached|hard stop/) }' \"$1/OUTCAR\"",
     "}",
 ]
 
@@ -530,10 +533,10 @@ def _with_fract(cell: Cell, fract) -> Cell:
     atoms, _ = sorted_by_species(cell)
     lattice = np.asarray(cell.lattice, dtype=float)
     moved = tuple(
-        CellAtom(atom.label, atom.element, np.asarray(f, float), np.asarray(f, float) @ lattice, atom.occupancy, atom.source_index)
+        replace(atom, fract=np.asarray(f, float), cart=np.asarray(f, float) @ lattice)
         for atom, f in zip(atoms, fract)
     )
-    return Cell(cell.name, cell.lengths, cell.angles, lattice, moved, cell.space_group, cell.source)
+    return replace(cell, lattice=lattice, atoms=moved)
 
 
 def _neb_script(settings: Dict, opts: Dict, count: int, gamma_only: bool) -> str:

@@ -122,6 +122,12 @@ SPIN_MODES = (
 BAND_TASK = TASKS[4]
 DFPT_TASK = TASKS[9]
 
+# Said for the single band task and for a workflow's bands step, each with its own ending.
+PBE0_BANDS_NOTE = (
+    "PBE0 bands can jump between path points with VASP's default treatment of the Coulomb "
+    "singularity. For a bulk insulator set HFRCUT = -1 in the additional tags"
+)
+
 
 def default_settings() -> Dict:
     return {
@@ -248,7 +254,7 @@ def frozen_cell_indices(cell: Cell, settings: Dict) -> set:
     """Cell indices to freeze, mapped from the MoleditPy atom selection.
 
     The selection numbers atoms in the molecule, so it only means anything for a
-    cell whose atoms came from there (boxed, typed-in or recorded cell) — against
+    cell whose atoms came from there (boxed, typed-in or recorded cell): against
     a CIF it would freeze whichever sites happen to share those numbers.  In a
     supercell each selected atom recurs once per image, and every image must be
     frozen or the copies drift apart.
@@ -1073,7 +1079,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
     if is_molecule and max(mesh) > 1:
         messages.append(
             f"An isolated molecule in a box is being sampled with a {mesh[0]}x{mesh[1]}x{mesh[2]} "
-            "k-mesh — Gamma-only is enough and much cheaper."
+            "k-mesh. Gamma-only is enough and much cheaper."
         )
 
     ismear = _effective_ismear(settings)
@@ -1099,7 +1105,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
         )
     if is_molecule and ismear not in (0, -1):
         messages.append(
-            "A molecule has discrete levels — Gaussian (ISMEAR=0) with a small SIGMA is the "
+            "A molecule has discrete levels: Gaussian (ISMEAR=0) with a small SIGMA is the "
             "safe choice; MP or tetrahedron smearing is for metals."
         )
 
@@ -1110,7 +1116,8 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "MAGMOM/LNONCOLLINEAR error)."
         )
     unpaired = int(settings.get("molecule_multiplicity", 1) or 1) - 1
-    if unpaired > 0 and mode == SPIN_MODES[0] and not {"ISPIN", "LNONCOLLINEAR", "LSORBIT"} & set(extra):
+    # Not for a recorded crystal: its bare atoms count as radicals once RDKit sanitises them.
+    if unpaired > 0 and cell.source in ("molecule", "manual") and mode == SPIN_MODES[0] and not {"ISPIN", "LNONCOLLINEAR", "LSORBIT"} & set(extra):
         messages.append(
             f"The molecule has {unpaired} unpaired electron{'s' if unpaired > 1 else ''}, but this run "
             "is not spin-polarised and treats them as paired; choose 'Collinear (ISPIN=2)' under Spin on the "
@@ -1235,17 +1242,13 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 f"A hybrid or meta-GGA band structure needs '{ZERO_WEIGHT}' on the K-points tab."
             )
         if settings.get("functional") == PBE0 and "HFRCUT" not in extra:
-            messages.append(
-                "PBE0 bands can jump between path points with VASP's default treatment of the "
-                "Coulomb singularity. For a bulk insulator set HFRCUT = -1 in the additional tags, "
-                "and the same in the SCF run it is compared with."
-            )
+            messages.append(PBE0_BANDS_NOTE + ", and the same in the SCF run it is compared with.")
     elif task == "Band structure (non-SCF)":
         if line_mode:
-            messages.append("ICHARG=11 reads CHGCAR from a previous SCF run — copy it in first.")
+            messages.append("ICHARG=11 reads CHGCAR from a previous SCF run: copy it in first.")
         else:
             messages.append(
-                "ICHARG=11 reads CHGCAR from a previous SCF run — copy it in, and choose the "
+                "ICHARG=11 reads CHGCAR from a previous SCF run: copy it in, and choose the "
                 "line-mode k-path on the K-points tab for the band structure."
             )
     dispersion = _vdw_warning(settings)
@@ -1317,7 +1320,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             )
         if variable_cell and encut < 600.0:
             messages.append(
-                "A variable-cell run suffers Pulay stress — raise ENCUT by ~30% or re-relax "
+                "A variable-cell run suffers Pulay stress: raise ENCUT by ~30% or re-relax "
                 "at the final volume."
             )
 
@@ -1330,7 +1333,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
         elif not _follows_molecule(cell):
             messages.append(
                 "Selective dynamics numbers atoms by the MoleditPy selection, which does not "
-                "correspond to a cell built from a CIF — nothing is frozen. Freeze a slab by "
+                "correspond to a cell built from a CIF: nothing is frozen. Freeze a slab by "
                 "editing the T/F flags in POSCAR."
             )
 
@@ -1350,7 +1353,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
         else:
             messages.append(
                 f"The cell carries a net charge of {charge:+d}. VASP neutralises the cell with "
-                "a uniform background, so set NELECT (neutral value - charge) — choose a POTCAR "
+                "a uniform background, so set NELECT (neutral value - charge), or choose a POTCAR "
                 "library to have it computed." + monopole
             )
         if dipole != DIPOLE_MODES[0] and _charged_non_cubic(cell, charge):
