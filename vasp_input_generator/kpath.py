@@ -16,14 +16,16 @@ textbook path of a low-symmetry crystal.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from functools import lru_cache
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .cell_model import Cell, looks_like_slab
 
 _LENGTH_TOL = 1e-3  # relative
-_ANGLE_TOL = 0.5  # degrees
+# As tight as the lengths: at 0.5 a rhombohedral cell of 89.6 degrees passed as cubic.
+_ANGLE_TOL = 0.1  # degrees
 _BCC_ANGLE = float(np.degrees(np.arccos(-1.0 / 3.0)))  # 109.47
 
 
@@ -299,6 +301,57 @@ def full_mesh(mesh: Sequence[int], time_reversal: bool = True) -> List[Tuple[Tup
     return [((fold(i, n1), fold(j, n2), fold(k, n3)), seen[(i, j, k)]) for i, j, k in order]
 
 
+@lru_cache(maxsize=16)
+def _lattice_rotations(lattice: Tuple[float, ...]) -> Tuple[np.ndarray, ...]:
+    """Integer matrices R (rows: the new cell vectors) that keep every length and angle.
+
+    Entries are limited to -1, 0 and 1, which covers a reduced cell; for a very
+    skewed one some rotations are missed, never invented.
+    """
+    vectors = np.array(np.meshgrid(*[(-1, 0, 1)] * 3, indexing="ij")).reshape(3, -1).T
+    basis = np.asarray(lattice, dtype=float).reshape(3, 3)
+    metric = basis @ basis.T
+    products = vectors @ metric @ vectors.T
+    tolerance = 1e-4 * float(metric.diagonal().max())
+    rows = [np.flatnonzero(abs(products.diagonal() - metric[i, i]) < tolerance) for i in range(3)]
+    found = []
+    for i in rows[0]:
+        for j in rows[1][abs(products[i, rows[1]] - metric[0, 1]) < tolerance]:
+            fits = (abs(products[i, rows[2]] - metric[0, 2]) < tolerance) & (
+                abs(products[j, rows[2]] - metric[1, 2]) < tolerance
+            )
+            found.extend(vectors[[i, j, k]] for k in rows[2][fits])
+    return tuple(found)
+
+
+def smallest_irreducible_count(
+    cell: Cell, mesh: Sequence[int], monkhorst: bool = False, symmetry: bool = True
+) -> Optional[int]:
+    """The fewest k-points an unshifted mesh can reduce to; None for a mesh above 10x10x10.
+
+    Counts the orbits under the rotations of the empty lattice and k -> -k. The
+    atoms can only lower that symmetry, so the real count is this or larger.
+    """
+    size = np.array([max(1, int(v)) for v in mesh])
+    if size.max() > 10:
+        return None
+    # Half steps keep the points whole numbers: k = (2 i + offset) / (2 n).
+    offset = np.array([1 if monkhorst and n % 2 == 0 else 0 for n in size])
+    index = np.array(np.meshgrid(*[np.arange(n) for n in size], indexing="ij")).reshape(3, -1).T
+    points = (2 * index + offset) / (2.0 * size)
+    lattice = tuple(float(v) for v in np.asarray(cell.lattice, dtype=float).flat)
+    rotations = _lattice_rotations(lattice) if symmetry else (np.eye(3), -np.eye(3))
+    orbit = np.arange(len(points))
+    for rotation in rotations:
+        steps = (points @ np.asarray(rotation).T * 2 * size - offset) / 2.0
+        whole = np.round(steps)
+        if abs(steps - whole).max() > 1e-6:
+            continue  # this rotation does not map the mesh onto itself
+        i, j, k = (whole.astype(int) % size).T
+        orbit = np.minimum(orbit, (i * size[1] + j) * size[2] + k)
+    return len(np.unique(orbit))
+
+
 def zero_weight_kpoints(
     cell: Cell,
     path: KPath,
@@ -306,7 +359,7 @@ def zero_weight_kpoints(
     mesh: Sequence[int],
     time_reversal: bool = True,
 ) -> str:
-    """Explicit KPOINTS for a hybrid band structure: the SCF mesh, then the path at weight 0.
+    """Explicit KPOINTS for a hybrid or meta-GGA band structure: the SCF mesh, then the path at weight 0.
 
     The weighted points carry the self-consistent density; the zero-weight ones
     only get their eigenvalues computed. This is the layout of the VASP wiki's

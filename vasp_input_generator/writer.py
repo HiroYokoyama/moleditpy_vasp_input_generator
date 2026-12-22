@@ -58,6 +58,31 @@ HYBRIDS = (HSE06, PBE0)
 META_GGAS = (SCAN, R2SCAN)
 
 VDW_OPTIONS = ("None", "DFT-D2 (IVDW=1)", "DFT-D3 (IVDW=11)", "DFT-D3(BJ) (IVDW=12)", "TS (IVDW=2)")
+IVDW = {VDW_OPTIONS[1]: 1, VDW_OPTIONS[2]: 11, VDW_OPTIONS[3]: 12, VDW_OPTIONS[4]: 2}
+
+# Functionals whose damping parameters VASP holds itself (VASP wiki: DFT-D2,
+# DFT-D3, Tkatchenko-Scheffler method; VASP forum p=26960 for D3).
+_D3_BUILT_IN = ("PBE (POTCAR default)", "PBEsol", "PS (PBEsol)", "RPBE", PBE0, SCAN)
+VDW_BUILT_IN = {
+    1: ("PBE (POTCAR default)", PBE0),
+    2: ("PBE (POTCAR default)", PBE0, HSE06),
+    11: _D3_BUILT_IN,
+    12: _D3_BUILT_IN,
+}
+# Published D3 parameters VASP does not hold: 6.x stops without them and 5.4.4
+# silently takes the PBE ones. HSE06: VASP forum p=25741 (BJ) and p=26467 (zero);
+# r2SCAN: Ehlert et al., J. Chem. Phys. 154, 061101 (2021), VASP forum p=33726.
+VDW_PUBLISHED = {
+    (HSE06, 11): (("VDW_SR", 1.129), ("VDW_S8", 0.109)),
+    (HSE06, 12): (("VDW_A1", 0.383), ("VDW_S8", 2.310), ("VDW_A2", 5.685)),
+    (R2SCAN, 12): (("VDW_A1", 0.49484001), ("VDW_S8", 0.78981345), ("VDW_A2", 5.73083694)),
+}
+VDW_NEEDED = {
+    1: ("VDW_S6",),
+    2: ("VDW_SR",),
+    11: ("VDW_SR", "VDW_S8"),
+    12: ("VDW_A1", "VDW_S8", "VDW_A2"),
+}
 
 SMEARING = (
     "Gaussian (ISMEAR=0)",
@@ -65,6 +90,7 @@ SMEARING = (
     "Fermi (ISMEAR=-1)",
     "Tetrahedron + Blochl (ISMEAR=-5)",
 )
+TETRAHEDRON = (-4, -5, -14, -15)
 
 LINE_MODE = "Line-mode (band path)"
 ZERO_WEIGHT = "Mesh + zero-weight path (hybrid bands)"
@@ -92,6 +118,9 @@ SPIN_MODES = (
     "Noncollinear (LNONCOLLINEAR)",
     "Spin-orbit coupling (LSORBIT)",
 )
+
+BAND_TASK = TASKS[4]
+DFPT_TASK = TASKS[9]
 
 
 def default_settings() -> Dict:
@@ -137,6 +166,8 @@ def default_settings() -> Dict:
         # Net charge of the cell; NELECT is written when the POTCARs are known.
         "net_charge": 0,
         "charge_from_molecule": True,
+        # Spin multiplicity of the molecule, filled in by the dialog; only checked.
+        "molecule_multiplicity": 1,
         "temperature": 300.0,
         "potim": 1.0,
         "pressure": 0.0,  # kB, NPT
@@ -204,24 +235,34 @@ def starting_mode(cell: Cell, settings: Dict) -> "modes.Mode":
     return modes.mode_for(cell, str(settings.get("mode_source") or "").strip())
 
 
+def _has_source_indices(cell: Cell) -> bool:
+    return bool(cell.atoms) and all(atom.source_index is not None for atom in cell.atoms)
+
+
+def _follows_molecule(cell: Cell) -> bool:
+    """True when the MoleditPy atom numbers mean something for this cell."""
+    return cell.source == "molecule" or _has_source_indices(cell)
+
+
 def frozen_cell_indices(cell: Cell, settings: Dict) -> set:
     """Cell indices to freeze, mapped from the MoleditPy atom selection.
 
     The selection numbers atoms in the molecule, so it only means anything for a
-    molecule-sourced cell — against a CIF it would freeze whichever sites happen
-    to share those numbers.  In a supercell each selected atom recurs once per
-    image, and every image must be frozen or the copies drift apart.
+    cell whose atoms came from there (boxed, typed-in or recorded cell) — against
+    a CIF it would freeze whichever sites happen to share those numbers.  In a
+    supercell each selected atom recurs once per image, and every image must be
+    frozen or the copies drift apart.
     """
     if not settings.get("selective_dynamics"):
         return set()
     selected = {int(index) for index in settings.get("frozen_indices") or []}
-    if not selected or cell.source != "molecule":
+    if not selected or not _follows_molecule(cell):
         return set()
 
     # Each site remembers which MoleditPy atom it came from. Counting rows
     # instead goes wrong as soon as a ghost atom is left out of the cell:
     # every atom after it shifts down one row and the wrong atom is frozen.
-    if cell.atoms and all(atom.source_index is not None for atom in cell.atoms):
+    if _has_source_indices(cell):
         return {
             index for index, atom in enumerate(cell.atoms) if atom.source_index in selected
         }
@@ -256,8 +297,8 @@ def _task_tags(settings: Dict, counts: Optional[Sequence] = None) -> List[tuple]
         tags += [("IBRION", 2), ("ISIF", 3), ("NSW", nsw), ("EDIFFG", settings.get("ediffg", -0.02))]
     elif task == "Density of states":
         tags += [("IBRION", -1), ("NSW", 0), ("LORBIT", 11), ("NEDOS", 3001)]
-    elif task == "Band structure (non-SCF)" and is_hybrid(settings):
-        # A hybrid run cannot keep the density fixed (the VASP wiki: never set
+    elif task == BAND_TASK and needs_scf_bands(settings):
+        # The density cannot be kept fixed here (the VASP wiki: never set
         # ICHARG=11); the path rides along as zero-weight points of an SCF run.
         tags += [("IBRION", -1), ("NSW", 0), ("LORBIT", 11)]
     elif task == "Band structure (non-SCF)":
@@ -314,6 +355,8 @@ def _task_tags(settings: Dict, counts: Optional[Sequence] = None) -> List[tuple]
             ("POTIM", 0.015),
             ("NFREE", 2),
             ("NSW", 1),
+            # The small error of real-space projection shows in differences of forces.
+            ("LREAL", ".FALSE."),
             ("EDIFF", min(float(settings.get("ediff", 1e-6)), 1e-8)),
         ]
     elif task == "Phonons + dielectric (DFPT)":
@@ -360,14 +403,29 @@ def is_hybrid(settings: Dict) -> bool:
     return settings.get("functional") in HYBRIDS
 
 
+def needs_scf_bands(settings: Dict) -> bool:
+    """True when bands or a DOS cannot be run from a fixed density (ICHARG = 11).
+
+    Hybrids never can. Meta-GGAs need the kinetic energy density as well: VASP
+    stops with ICHARG > 9 up to 6.5, and 6.6 lifts that only when the SCF's
+    TAUCAR is copied along with CHGCAR, so the way that works in every version
+    (the path as zero-weight points of an SCF run) is written.
+    """
+    return is_hybrid(settings) or settings.get("functional") in META_GGAS
+
+
 def _functional_tags(settings: Dict) -> List[tuple]:
     functional = settings.get("functional", FUNCTIONALS[0])
     if functional in HYBRIDS:
         tags: List[tuple] = [("LHFCALC", True)]
         if functional == HSE06:
             tags.append(("HFSCREEN", 0.2))
-        # Damped with TIME = 0.4 is the hybrid setup that converged for the
+        tags.append(("LASPH", True))
+        # All and Damped are the algorithms meant for hybrids. Anything else is
+        # replaced by Damped with TIME = 0.4, the setup that converged for the
         # Si HSE06 runs this generator was checked against.
+        if settings.get("algo") == "All":
+            return tags + [("ALGO", "All")]
         return tags + [("ALGO", "Damped"), ("TIME", 0.4)]
     if functional == SCAN:
         return [("METAGGA", "SCAN"), ("LASPH", True)]
@@ -385,14 +443,30 @@ def _functional_tags(settings: Dict) -> List[tuple]:
 
 
 def _vdw_tags(settings: Dict) -> List[tuple]:
-    mapping = {
-        "DFT-D2 (IVDW=1)": 1,
-        "TS (IVDW=2)": 2,
-        "DFT-D3 (IVDW=11)": 11,
-        "DFT-D3(BJ) (IVDW=12)": 12,
-    }
-    value = mapping.get(settings.get("vdw", "None"))
-    return [("IVDW", value)] if value else []
+    value = IVDW.get(settings.get("vdw", "None"))
+    if not value:
+        return []
+    return [("IVDW", value), *VDW_PUBLISHED.get((settings.get("functional"), value), ())]
+
+
+def _vdw_warning(settings: Dict) -> Optional[str]:
+    """A dispersion correction VASP has no damping parameters for with this functional."""
+    label, functional = settings.get("vdw", "None"), settings.get("functional", FUNCTIONALS[0])
+    value = IVDW.get(label)
+    if not value or functional in VDW_BUILT_IN[value] or (functional, value) in VDW_PUBLISHED:
+        return None
+    extra = _extra(settings)
+    needed = [tag for tag in VDW_NEEDED[value] if tag not in extra]
+    if "IVDW" in extra or not needed:
+        return None
+    text = (
+        f"VASP has no {label.split(' (IVDW')[0]} parameters for {functional.split(' (')[0]}: set "
+        f"{', '.join(needed)} in the additional tags or choose another correction. Without them "
+        "VASP stops or uses values fitted to another functional."
+    )
+    if functional in META_GGAS:
+        text += " rVV10 is the usual partner of SCAN and r2SCAN."
+    return text
 
 
 def _smearing_tags(settings: Dict) -> List[tuple]:
@@ -431,6 +505,11 @@ def parse_species_values(text: str, what: str = "value") -> Dict[str, float]:
         element = element.strip().capitalize()
         if not sep or not re.fullmatch(r"[A-Z][a-z]?", element):
             raise ValueError(f"Write each {what} as Element=number, e.g. Fe=3 (got '{item}').")
+        if element in values:
+            raise ValueError(
+                f"{element} is given twice: each {what} holds for every {element} atom. For "
+                "different values on atoms of one element write the tag in the additional INCAR tags."
+            )
         try:
             values[element] = float(number)
         except ValueError:
@@ -508,14 +587,20 @@ def hubbard_values(settings: Dict) -> Dict[str, float]:
     return parse_species_values(settings.get("ldau_values", ""), "U value")
 
 
+def _active_hubbard(settings: Dict, counts: Optional[Sequence]) -> Dict[str, float]:
+    """The non-zero U values of species in the cell; empty means DFT+U does nothing."""
+    values = hubbard_values(settings)
+    return {element: values[element] for element, _ in counts or [] if values.get(element)}
+
+
 def _ldau_tags(settings: Dict, counts: Optional[Sequence]) -> List[tuple]:
     """Dudarev DFT+U (LDAUTYPE=2): only U - J counts, so J is written as 0.
 
     Species without a U get LDAUL = -1, which switches the on-site term off for them.
     """
-    if not settings.get("ldau") or not counts:
+    values = _active_hubbard(settings, counts)
+    if not values:
         return []
-    values = hubbard_values(settings)
     elements = [element for element, _ in counts]
     ldaul, ldauu = [], []
     for element in elements:
@@ -536,20 +621,18 @@ def _lmaxmix(settings: Dict, counts: Optional[Sequence]) -> int:
     """LMAXMIX for runs whose on-site density matters.
 
     VASP's default (2) drops the d/f part of the density it mixes and writes to
-    CHGCAR: DFT+U often needs 4 (d) or 6 (f), and reading a CHGCAR with
-    ICHARG=11 strictly needs it, as does noncollinear magnetism.
+    CHGCAR: DFT+U often needs 4 (d) or 6 (f) for the species with a U, and
+    reading a CHGCAR with ICHARG=11 strictly needs it for every species, as does
+    noncollinear magnetism.
     """
     if not counts:
         return 2
-    task = settings.get("task", TASKS[0])
-    if not (settings.get("ldau") or task == "Band structure (non-SCF)" or is_noncollinear(settings)):
-        return 2
-    if settings.get("ldau"):
-        values = hubbard_values(settings)
-        elements = [element for element, _ in counts if values.get(element)]
-    else:
-        elements = [element for element, _ in counts]
-    return potentials.lmaxmix_for(elements)
+    fixed_density = str(
+        _extra(settings).get("ICHARG", dict(settings.get("_overrides") or []).get("ICHARG", ""))
+    ).startswith("11")
+    if settings.get("task") == BAND_TASK or fixed_density or is_noncollinear(settings):
+        return potentials.lmaxmix_for([element for element, _ in counts])
+    return potentials.lmaxmix_for(list(_active_hubbard(settings, counts)))
 
 
 def dipole_centre(cell: Cell) -> Tuple[float, float, float]:
@@ -572,11 +655,21 @@ def dipole_centre(cell: Cell) -> Tuple[float, float, float]:
     return tuple(round(value, 6) for value in centre)
 
 
+def _charged_non_cubic(cell: Optional[Cell], charge: float) -> bool:
+    """Where VASP stops with LDIPOL: the potential of a charged cell is corrected in cubic ones only."""
+    if cell is None or not charge:
+        return False
+    metric = np.asarray(cell.lattice, dtype=float) @ np.asarray(cell.lattice, dtype=float).T
+    return not np.allclose(metric, np.eye(3) * metric[0, 0], rtol=0, atol=1e-5 * metric[0, 0])
+
+
 def _dipole_tags(settings: Dict, cell: Optional[Cell]) -> List[tuple]:
     mode = settings.get("dipole", DIPOLE_MODES[0])
     if mode not in DIPOLE_MODES[1:]:
         return []
-    tags: List[tuple] = [("LDIPOL", True), ("IDIPOL", 3 if mode == DIPOLE_MODES[1] else 4)]
+    tags: List[tuple] = [("IDIPOL", 3 if mode == DIPOLE_MODES[1] else 4)]
+    if not _charged_non_cubic(cell, float(settings.get("net_charge", 0) or 0)):
+        tags.insert(0, ("LDIPOL", True))
     if cell is not None:
         # VASP's own guess puts the centre opposite the density minimum; giving
         # the atoms' centre (VASP wiki: the centre of mass for slabs and
@@ -624,14 +717,23 @@ def build_incar(
         ("ALGO", settings.get("algo", "Normal")),
         ("NELM", int(settings.get("nelm", 120))),
         ("LREAL", settings.get("lreal", "Auto")),
-        ("ISYM", int(settings.get("isym", 2))),
     ]
+    isym = int(settings.get("isym", 2))
+    if isym != 2 or not is_hybrid(settings):
+        # VASP's own default for hybrids is 3, not the 2 of other functionals.
+        tags.append(("ISYM", isym))
     tags = _merge(tags, _functional_tags(settings))
     tags += _smearing_tags(settings)
     tags = _merge(tags, _task_tags(settings, counts))
 
-    tags += _spin_tags(settings, counts)
-    tags += _ldau_tags(settings, counts)
+    spin, ldau = _spin_tags(settings, counts), _ldau_tags(settings, counts)
+    tags += spin + ldau
+    written = {key for key, _ in tags}
+    if (ldau or is_noncollinear(settings)) and "LASPH" not in written:
+        # Aspherical terms inside the PAW spheres matter for these (VASP wiki, LASPH).
+        tags.append(("LASPH", True))
+    if spin and settings.get("task") not in MD_TASKS and "LORBIT" not in written:
+        tags.append(("LORBIT", 11))  # the moments per atom in OUTCAR
     lmaxmix = _lmaxmix(settings, counts)
     if lmaxmix > 2:
         tags.append(("LMAXMIX", lmaxmix))
@@ -647,13 +749,23 @@ def build_incar(
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
     tags.append(("LCHARG", ".TRUE." if settings.get("lcharg") else ".FALSE."))
     ncore = int(settings.get("ncore", 0) or 0)
-    if ncore > 1:
+    if ncore > 1 and settings.get("task") not in PHONON_TASKS:
+        # Phonon runs change the k-point set on the way, which VASP refuses
+        # with more than one core per band.
         tags.append(("NCORE", ncore))
 
     extra = str(settings.get("extra_incar") or "").strip()
     extra_tags = _extra_tags(extra)
-    # Emit one definition per tag: an extra setting replaces its generated one.
-    lines = [_assignment(key, value) for key, value in tags if key not in extra_tags]
+    # Emit one definition per tag: an extra setting replaces its generated one,
+    # and the one that is another name for the same choice.
+    replaced = set(extra_tags)
+    if "NPAR" in replaced:
+        replaced.add("NCORE")
+    if "IALGO" in replaced:
+        replaced |= {"ALGO", "TIME"}
+    elif "ALGO" in replaced and not extra_tags["ALGO"].upper().startswith("D"):
+        replaced.add("TIME")  # written for ALGO = Damped only
+    lines = [_assignment(key, value) for key, value in tags if key not in replaced]
     if extra:
         lines.append("")
         lines.append("! --- additional tags ---")
@@ -742,9 +854,20 @@ def _extra_tags(text: str) -> Dict[str, str]:
     return tags
 
 
+def _extra(settings: Dict) -> Dict[str, str]:
+    return _extra_tags(str(settings.get("extra_incar") or ""))
+
+
 def _effective_ismear(settings: Dict) -> int:
-    value = _extra_tags(str(settings.get("extra_incar") or "")).get("ISMEAR")
+    value = _extra(settings).get("ISMEAR")
     return int(value) if value is not None else _smearing_tags(settings)[0][1]
+
+
+def _effective_encut(settings: Dict) -> float:
+    try:
+        return float(re.sub("[dD]", "E", _extra(settings)["ENCUT"].split()[0]))
+    except (KeyError, ValueError):
+        return float(settings.get("encut", 520.0))
 
 
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
@@ -755,14 +878,21 @@ def input_errors(cell: Cell, settings: Dict) -> List[str]:
             return [str(exc)]
     ismear = _effective_ismear(settings)
     mesh = _effective_mesh(cell, settings)
-    if settings.get("kpoint_mode") == LINE_MODE and is_hybrid(settings):
+    if settings.get("task") == DFPT_TASK and needs_scf_bands(settings):
         return [
-            "A hybrid functional cannot run a non-SCF band structure on a line-mode path; "
-            f"choose '{ZERO_WEIGHT}' on the K-points tab."
+            "DFPT phonons (IBRION=8, LEPSILON) work with LDA and GGA functionals only, not with "
+            "a hybrid or meta-GGA; use 'Phonons (finite differences)'."
         ]
-    if ismear in (-4, -5, -14, -15) and settings.get("kpoint_mode") == LINE_MODE:
+    if settings.get("kpoint_mode") == LINE_MODE and needs_scf_bands(settings):
+        return [
+            "A hybrid or meta-GGA functional cannot run a non-SCF band structure on a line-mode "
+            f"path; choose '{ZERO_WEIGHT}' on the K-points tab."
+        ]
+    if ismear in TETRAHEDRON and settings.get("kpoint_mode") == LINE_MODE:
         return [f"The tetrahedron method (ISMEAR={ismear}) cannot be used with a line-mode k-path; use Gaussian smearing for a band structure."]
-    if ismear in (-4, -5, -14, -15) and mesh[0] * mesh[1] * mesh[2] < 4:
+    if ismear in TETRAHEDRON and settings.get("kpoint_mode") == ZERO_WEIGHT:
+        return [f"The tetrahedron method (ISMEAR={ismear}) cannot be used with a list of k-points and a zero-weight path; use Gaussian smearing for a band structure."]
+    if ismear in TETRAHEDRON and mesh[0] * mesh[1] * mesh[2] < 4:
         return [f"The tetrahedron method (ISMEAR={ismear}) requires at least 4 k-points; choose a larger mesh or Gaussian smearing."]
     return []
 
@@ -811,6 +941,27 @@ def build_kpoints(cell: Cell, settings: Optional[Dict] = None) -> str:
 # --------------------------------------------------------------------------
 
 
+def _potcar_remarks(elements: Sequence[str], recommended: bool) -> List[str]:
+    """Notes on the chosen potentials, with or without a library."""
+    if not recommended:
+        return []
+    lines = []
+    unmapped = potentials.unmapped_elements(elements)
+    if unmapped:
+        lines.append(
+            "# No recommended-set entry for: "
+            + ", ".join(unmapped)
+            + " (plain symbol used)."
+        )
+    frozen = potentials.potcar_names(potentials.frozen_f_elements(elements))
+    if frozen:
+        lines += [
+            f"# {', '.join(frozen)}: trivalent ion with the 4f electrons frozen in the core, so no 4f",
+            "# magnetism and no U on 4f. For those use the plain potential; for a divalent ion the _2 one.",
+        ]
+    return lines
+
+
 def build_potcar_notes(
     cell: Cell,
     settings: Optional[Dict] = None,
@@ -840,9 +991,9 @@ def build_potcar_notes(
         top = max(found, key=lambda info: info.enmax)
         lines += [
             "#",
-            f"# Largest ENMAX: {top.enmax:.1f} eV ({top.name}); ENCUT = {float(settings.get('encut', 0)):g} eV.",
+            f"# Largest ENMAX: {top.enmax:.1f} eV ({top.name}); ENCUT = {_effective_encut(settings):g} eV.",
         ]
-        return "\n".join(lines) + "\n"
+        return "\n".join(lines + _potcar_remarks(elements, recommended)) + "\n"
 
     lines = [
         "# POTCAR is licensed VASP data and cannot be generated here.",
@@ -857,14 +1008,7 @@ def build_potcar_notes(
             "# Not found in the POTCAR library "
             f"({settings.get('potcar_library')}): " + ", ".join(missing)
         )
-    unmapped = potentials.unmapped_elements(elements)
-    if unmapped and recommended:
-        lines.append(
-            "# No recommended-set entry for: "
-            + ", ".join(unmapped)
-            + " (plain symbol used)."
-        )
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines + _potcar_remarks(elements, recommended)) + "\n"
 
 
 def build_all(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
@@ -917,6 +1061,15 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "The slab is sampled along the vacuum direction; set the third k-point to 1."
         )
 
+    bands = kpath.path_for(cell)
+    if settings.get("kpoint_mode") == "Monkhorst-Pack mesh":
+        axes = {"hexagonal": mesh[:2], "2D hexagonal": mesh[:2], "fcc": mesh}.get(bands.lattice, ())
+        if any(n > 1 and n % 2 == 0 for n in axes):
+            messages.append(
+                f"An even Monkhorst-Pack mesh breaks the symmetry of this {bands.lattice} cell and "
+                "converges slowly; use a Gamma-centred mesh."
+            )
+
     if is_molecule and max(mesh) > 1:
         messages.append(
             f"An isolated molecule in a box is being sampled with a {mesh[0]}x{mesh[1]}x{mesh[2]} "
@@ -925,7 +1078,11 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
 
     ismear = _effective_ismear(settings)
     messages.extend(input_errors(cell, settings))
-    if ismear in (-4, -5, -14, -15) and (
+    task = settings.get("task", TASKS[0])
+    extra = _extra(settings)
+    if ismear in TETRAHEDRON:
+        messages.extend(_tetrahedron_warnings(cell, settings, task, mesh))
+    if ismear in TETRAHEDRON and (
         settings.get("kpoint_mode") == "Monkhorst-Pack mesh"
         or (
             settings.get("kpoint_mode") == "Gamma-centred mesh"
@@ -952,6 +1109,13 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             f"{mode.split(' (')[0]} runs need the vasp_ncl executable (vasp_std stops with a "
             "MAGMOM/LNONCOLLINEAR error)."
         )
+    unpaired = int(settings.get("molecule_multiplicity", 1) or 1) - 1
+    if unpaired > 0 and mode == SPIN_MODES[0] and not {"ISPIN", "LNONCOLLINEAR", "LSORBIT"} & set(extra):
+        messages.append(
+            f"The molecule has {unpaired} unpaired electron{'s' if unpaired > 1 else ''}, but this run "
+            "is not spin-polarised and treats them as paired; choose 'Collinear (ISPIN=2)' under Spin on the "
+            "Calculation tab."
+        )
     if mode != SPIN_MODES[0] and is_molecule and not str(settings.get("magmom_species") or "").strip() \
             and settings.get("magmom_auto", True):
         messages.append(
@@ -967,17 +1131,48 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
         stray = sorted(set(values) - present)
         if stray:
             messages.append(f"U is given for {', '.join(stray)}, which is not in the structure.")
-        if values and spin_mode(settings) == SPIN_MODES[0]:
+        if any(values.values()) and spin_mode(settings) == SPIN_MODES[0]:
             messages.append(
                 "DFT+U is usually run spin-polarised for open-shell d or f ions; check that a "
                 "non-spin-polarised run is what you intend."
             )
+    if settings.get("recommended_potcar", True):
+        # Set on purpose: a U, or a moment typed for a spin-polarised run.
+        chosen = set(_active_hubbard(settings, sorted_by_species(cell)[1]))
+        if mode != SPIN_MODES[0]:
+            typed = parse_species_values(settings.get("magmom_species", ""), "moment")
+            chosen |= {element for element, moment in typed.items() if moment}
+        present = [element for element, _ in sorted_by_species(cell)[1]]
+        frozen = [el for el in potentials.frozen_f_elements(present) if el in chosen]
+        if frozen:
+            messages.append(
+                f"The recommended potential {', '.join(potentials.potcar_names(frozen))} keeps the 4f "
+                f"electrons in the core, so the U or moment set for {', '.join(frozen)} has no 4f shell "
+                "to act on. Use the plain potential (untick the recommended PAW set) for 4f magnetism."
+            )
+        unmapped = potentials.unmapped_elements(present)
+        if unmapped:
+            messages.append(
+                f"No recommended potential is listed for {', '.join(unmapped)}; the plain symbol is "
+                "used, so check that it is the potential you want."
+            )
 
-    task = settings.get("task", TASKS[0])
+    if task == "Relax ions + cell" and (is_molecule or is_slab) and "ISIF" not in extra:
+        messages.append(
+            "Relaxing the cell (ISIF=3) also shrinks the vacuum of a molecule in a box or a slab. "
+            "Use 'Relax ions'."
+        )
     if task == "Molecular dynamics (NPT)" and (is_molecule or is_slab):
         messages.append(
             "NPT lets the cell shrink and shear; a molecule in a box or a slab with vacuum "
             "would collapse its vacuum. Use NVT or NVE."
+        )
+    if task in PHONON_TASKS and int(settings.get("ncore", 0) or 0) > 1 and not {"NCORE", "NPAR"} & set(extra):
+        messages.append("NCORE is left out: VASP does not support it for phonon runs (KPAR is).")
+    if task == DFPT_TASK and settings.get("vdw", "None") != "None":
+        messages.append(
+            "VASP has no dispersion correction in DFPT phonons (IBRION=8): use 'Phonons (finite "
+            "differences)' to include it."
         )
     if task in PHONON_TASKS and not is_molecule:
         messages.append(
@@ -989,9 +1184,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "Frequencies are only meaningful at a minimum: relax the structure tightly "
             "(EDIFFG around -0.001) before the phonon run."
         )
-    if task == "Optical properties (LOPTICS)" and "NBANDS" not in _extra_tags(
-        str(settings.get("extra_incar") or "")
-    ):
+    if task == "Optical properties (LOPTICS)" and "NBANDS" not in extra:
         messages.append(
             "LOPTICS needs many empty bands: set NBANDS to two or three times the default in "
             "the additional tags (the Si optics run used 24 for 8 valence electrons)."
@@ -1016,7 +1209,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
 
     if task.startswith("Relax") and int(settings.get("nsw", 100)) < 1:
         messages.append("A relaxation with NSW=0 performs a single point calculation only.")
-    if task == "Band structure (non-SCF)" and not is_hybrid(settings):
+    if task == BAND_TASK and not needs_scf_bands(settings):
         level = _lmaxmix(settings, sorted_by_species(cell)[1])
         if level > 2:
             messages.append(
@@ -1036,10 +1229,16 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "Pasting the IBZKPT of the SCF run in its place, weights kept, is cheaper; the "
             "workflow script does this itself."
         )
-    if task == "Band structure (non-SCF)" and is_hybrid(settings):
+    if task == BAND_TASK and needs_scf_bands(settings):
         if not zero_weight:
             messages.append(
-                f"A hybrid band structure needs '{ZERO_WEIGHT}' on the K-points tab."
+                f"A hybrid or meta-GGA band structure needs '{ZERO_WEIGHT}' on the K-points tab."
+            )
+        if settings.get("functional") == PBE0 and "HFRCUT" not in extra:
+            messages.append(
+                "PBE0 bands can jump between path points with VASP's default treatment of the "
+                "Coulomb singularity. For a bulk insulator set HFRCUT = -1 in the additional tags, "
+                "and the same in the SCF run it is compared with."
             )
     elif task == "Band structure (non-SCF)":
         if line_mode:
@@ -1049,11 +1248,9 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 "ICHARG=11 reads CHGCAR from a previous SCF run — copy it in, and choose the "
                 "line-mode k-path on the K-points tab for the band structure."
             )
-    if settings.get("functional") in META_GGAS and settings.get("vdw", "None") != "None":
-        messages.append(
-            "The D2/D3/TS corrections are fitted to GGA functionals; SCAN and r2SCAN "
-            "pair with rVV10 or their own D3 parameters (set them in the additional tags)."
-        )
+    dispersion = _vdw_warning(settings)
+    if dispersion:
+        messages.append(dispersion)
     if is_hybrid(settings) and max(mesh) > 6:
         messages.append(
             f"A hybrid run on a {mesh[0]}x{mesh[1]}x{mesh[2]} mesh is expensive: the exact "
@@ -1065,11 +1262,17 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 "A line-mode k-path only samples the band path; use it for a non-SCF band "
                 "structure, not for an SCF, relaxation or MD run."
             )
-        path = kpath.path_for(cell)
-        if not path.standard:
+        if not bands.standard:
             messages.append(
-                f"No textbook path is known for this {path.lattice} cell; a generic path "
+                f"No textbook path is known for this {bands.lattice} cell; a generic path "
                 "through the zone-face centres is written instead."
+            )
+        folds = folded_cells(cell)
+        if folds > 1:
+            messages.append(
+                f"This cell holds {folds} primitive cells, so the bands are folded {folds} times and "
+                "the point labels are those of this cell. For the usual band structure tick 'Reduce to "
+                "the primitive cell' on the Structure tab, without supercell repeats."
             )
 
     dipole = settings.get("dipole", DIPOLE_MODES[0])
@@ -1084,13 +1287,15 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "periodic crystal."
         )
 
-    encut = float(settings.get("encut", 520.0))
+    encut = _effective_encut(settings)
     found, missing = potcar_set(cell, settings)
     variable_cell = task in ("Relax ions + cell", "Molecular dynamics (NPT)")
     if missing:
         messages.append(
             "Not in the POTCAR library: " + ", ".join(missing)
-            + ". POTCAR is not written; check the folder or the potential names."
+            + ". POTCAR is not written; check the folder, the potential names and that they are "
+            + ("LDA" if str(settings.get("functional")).startswith("LDA") else "PBE")
+            + " potentials."
         )
     if found and not missing:
         top = max(found, key=lambda info: info.enmax)
@@ -1107,7 +1312,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
     else:
         if encut < 300.0:
             messages.append(
-                f"ENCUT={settings.get('encut')} eV is low; use at least 1.3x the largest ENMAX in "
+                f"ENCUT={encut:g} eV is low; use at least 1.3x the largest ENMAX in "
                 "your POTCARs (typically 400-520 eV)."
             )
         if variable_cell and encut < 600.0:
@@ -1122,7 +1327,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
                 "Selective dynamics is on but nothing is selected in MoleditPy, so every atom "
                 "is free."
             )
-        elif not is_molecule:
+        elif not _follows_molecule(cell):
             messages.append(
                 "Selective dynamics numbers atoms by the MoleditPy selection, which does not "
                 "correspond to a cell built from a CIF — nothing is frozen. Freeze a slab by "
@@ -1131,17 +1336,36 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
 
     charge = int(net_charge or settings.get("net_charge", 0) or 0)
     if charge:
+        monopole = (
+            " For the energy error this leaves, use a cubic box ('Force a cubic box', Structure tab) "
+            f"with '{DIPOLE_MODES[2]}' on the Corrections tab."
+            if is_molecule and dipole == DIPOLE_MODES[0]
+            else ""
+        )
         if found and not missing:
             messages.append(
                 f"The cell carries a net charge of {charge:+d}: NELECT is written from the POTCAR "
-                "valences. VASP adds a uniform compensating background, so consider the "
-                "monopole correction (Corrections tab, dipole correction)."
+                "valences. VASP adds a uniform compensating background." + monopole
             )
         else:
             messages.append(
                 f"The cell carries a net charge of {charge:+d}. VASP neutralises the cell with "
                 "a uniform background, so set NELECT (neutral value - charge) — choose a POTCAR "
-                "library to have it computed — and consider a monopole correction."
+                "library to have it computed." + monopole
+            )
+        if dipole != DIPOLE_MODES[0] and _charged_non_cubic(cell, charge):
+            messages.append(
+                "VASP stops with LDIPOL in a charged cell that is not cubic, so only the energy "
+                "correction (IDIPOL, DIPOL) is written, without the one to the potential and forces."
+                + (
+                    " Its quadrupole part is also right for a cubic box only: tick 'Force a cubic "
+                    "box' on the Structure tab."
+                    if is_molecule
+                    else " The energy of a charged slab does not converge with the vacuum either; "
+                    "compare only runs with the same cell."
+                    if is_slab
+                    else ""
+                )
             )
 
     if is_molecule:
@@ -1153,6 +1377,95 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             )
 
     return messages
+
+
+def _tetrahedron_warnings(cell: Cell, settings: Dict, task: str, mesh: Sequence[int]) -> List[str]:
+    messages: List[str] = []
+    extra = _extra(settings)
+    algo = extra.get("IALGO", extra.get("ALGO", "Damped")).upper()
+    if is_hybrid(settings) and algo[:1] in ("D", "A", "5"):  # IALGO = 5X are the same methods
+        messages.append(
+            "A hybrid run with the tetrahedron method often fails to converge from scratch "
+            "(ALGO=Damped or All). Converge with Gaussian smearing and LWAVE first, then restart from "
+            "that WAVECAR."
+        )
+    if task.startswith("Relax") or task in MD_TASKS + MODE_TASKS + (NEB_TASK, TASKS[8]):
+        messages.append(
+            "The tetrahedron method gives forces and stresses that are off by up to 5-10% in metals; "
+            "use Methfessel-Paxton or Gaussian smearing for this run unless the system has a gap."
+        )
+    mode = settings.get("kpoint_mode", KPOINT_MODES[1])
+    shifted = mode in KPOINT_MODES[1:3] and any(float(v) != 0 for v in settings.get("kshift", [0, 0, 0]))
+    points = int(np.prod(mesh))
+    if mode in KPOINT_MODES[1:4] and points >= 4 and not shifted:
+        isym = extra.get("ISYM", dict(_task_tags(settings)).get("ISYM", settings.get("isym", 2)))
+        fewest = None
+        if str(isym).strip() != "-1":
+            fewest = kpath.smallest_irreducible_count(
+                cell, mesh, mode == KPOINT_MODES[2], symmetry=str(isym).strip() != "0"
+            )
+        if fewest is not None and fewest < 4:
+            messages.append(
+                f"Symmetry can reduce the {mesh[0]}x{mesh[1]}x{mesh[2]} mesh to {fewest} "
+                f"k-point{'s' if fewest > 1 else ''}, and VASP stops the tetrahedron method below 4; "
+                "use a denser mesh."
+            )
+    return messages
+
+
+_FOLDED: Dict[tuple, int] = {}
+
+
+def folded_cells(cell: Cell) -> int:
+    """How many primitive cells this cell holds; 1 when it is primitive or this is not known.
+
+    Counts the translations that map the structure onto itself within 0.02 A, so a
+    slightly distorted supercell is not called one. This is what
+    ``cell_model.translation_symmetries`` finds, but that takes seconds from
+    about 50 atoms on, too long for a check that runs while the user types.
+    """
+    key = (
+        tuple(np.asarray(cell.lattice, dtype=float).flat),
+        tuple((atom.element, atom.occupancy, *map(float, atom.fract)) for atom in cell.atoms),
+    )
+    if key not in _FOLDED:
+        if len(_FOLDED) >= 32:
+            _FOLDED.clear()
+        _FOLDED[key] = _count_translations(cell)
+    return _FOLDED[key]
+
+
+def _count_translations(cell: Cell, tolerance: float = 0.02, limit: int = 400) -> int:
+    count = len(cell.atoms)
+    if count < 2 or count > limit:
+        return 1
+    lattice = np.asarray(cell.lattice, dtype=float)
+    groups: Dict[tuple, list] = {}
+    for atom in cell.atoms:
+        groups.setdefault((atom.element, atom.occupancy), []).append(np.asarray(atom.fract, dtype=float))
+    sites = sorted((np.array(group) for group in groups.values()), key=len)
+
+    def lands(points: np.ndarray, group: np.ndarray) -> bool:
+        """Every point sits on a site of its own in ``group``."""
+        delta = points[:, None, :] - group[None, :, :]
+        delta -= np.round(delta)
+        squared = np.square(delta @ lattice).sum(axis=2)
+        nearest = squared.argmin(axis=1)
+        return bool(squared.min(axis=1).max() < tolerance**2) and len(np.unique(nearest)) == len(points)
+
+    # A translation carries the first atom of the rarest species onto another one.
+    first = sites[0]
+    found = 1
+    for target in first[1:]:
+        shift = target - first[0]
+        # One atom per species settles most cells before the full comparison
+        # (the last one: the first is where the shift was taken from).
+        if all(lands(group[-1:] + shift, group) for group in sites) and all(
+            lands(group + shift, group) for group in sites
+        ):
+            found += 1
+    # Translations form a group, so their number divides the count of every species.
+    return found if all(len(group) % found == 0 for group in sites) else 1
 
 
 def task_relaxation_hint(settings: Dict) -> bool:

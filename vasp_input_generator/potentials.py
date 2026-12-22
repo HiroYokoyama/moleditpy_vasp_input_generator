@@ -1,8 +1,8 @@
 """Recommended VASP PAW POTCAR names.
 
-Source: VASP wiki, "Available pseudopotentials" — the recommended set for the
-potpaw.64 PBE distribution (verified 2026-08-05).  Elements absent from the
-table fall back to the plain element symbol.
+Source: VASP wiki, "Choosing pseudopotentials", the standard potentials of the
+potpaw.64 PBE distribution (H to Cm, verified 2026-12-22).  Elements absent from
+the table fall back to the plain element symbol.
 """
 
 from __future__ import annotations
@@ -13,18 +13,21 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 RECOMMENDED_PAW: Dict[str, str] = {
-    "H": "H", "He": "He", "Li": "Li_sv", "Be": "Be", "B": "B", "C": "C",
-    "N": "N", "O": "O", "F": "F", "Ne": "Ne", "Na": "Na_pv", "Mg": "Mg",
+    "H": "H", "He": "He", "Li": "Li_sv", "Be": "Be_sv", "B": "B", "C": "C",
+    "N": "N", "O": "O", "F": "F", "Ne": "Ne", "Na": "Na_pv", "Mg": "Mg_pv",
     "Al": "Al", "Si": "Si", "P": "P", "S": "S", "Cl": "Cl", "Ar": "Ar",
     "K": "K_sv", "Ca": "Ca_sv", "Sc": "Sc_sv", "Ti": "Ti_sv", "V": "V_sv",
-    "Cr": "Cr_pv", "Mn": "Mn_pv", "Fe": "Fe", "Co": "Co", "Ni": "Ni",
-    "Cu": "Cu", "Zn": "Zn", "Ga": "Ga_d", "Ge": "Ge_d", "As": "As",
+    "Cr": "Cr_pv", "Mn": "Mn_pv", "Fe": "Fe_pv", "Co": "Co_pv", "Ni": "Ni_pv",
+    "Cu": "Cu_pv", "Zn": "Zn", "Ga": "Ga_d", "Ge": "Ge_d", "As": "As",
     "Se": "Se", "Br": "Br", "Kr": "Kr", "Rb": "Rb_sv", "Sr": "Sr_sv",
     "Y": "Y_sv", "Zr": "Zr_sv", "Nb": "Nb_sv", "Mo": "Mo_sv", "Tc": "Tc_pv",
     "Ru": "Ru_pv", "Rh": "Rh_pv", "Pd": "Pd", "Ag": "Ag", "Cd": "Cd",
     "In": "In_d", "Sn": "Sn_d", "Sb": "Sb", "Te": "Te", "I": "I", "Xe": "Xe",
-    "Cs": "Cs_sv", "Ba": "Ba_sv", "La": "La", "Ce": "Ce", "Hf": "Hf_pv",
-    "Ta": "Ta_pv", "W": "W_sv", "Re": "Re", "Os": "Os", "Ir": "Ir",
+    "Cs": "Cs_sv", "Ba": "Ba_sv", "La": "La", "Ce": "Ce", "Pr": "Pr_3",
+    "Nd": "Nd_3", "Pm": "Pm_3", "Sm": "Sm_3", "Eu": "Eu_3", "Gd": "Gd_3",
+    "Tb": "Tb_3", "Dy": "Dy_3", "Ho": "Ho_3", "Er": "Er_3", "Tm": "Tm_3",
+    "Yb": "Yb_3", "Lu": "Lu_3", "Hf": "Hf_pv",
+    "Ta": "Ta_pv", "W": "W_sv", "Re": "Re_pv", "Os": "Os_pv", "Ir": "Ir",
     "Pt": "Pt", "Au": "Au", "Hg": "Hg", "Tl": "Tl_d", "Pb": "Pb_d",
     "Bi": "Bi_d", "Po": "Po_d", "At": "At", "Rn": "Rn", "Fr": "Fr_sv",
     "Ra": "Ra_sv", "Ac": "Ac", "Th": "Th", "Pa": "Pa", "U": "U",
@@ -50,6 +53,11 @@ def unmapped_elements(elements: Sequence[str]) -> List[str]:
         for element in elements
         if str(element).strip().capitalize() not in RECOMMENDED_PAW
     ]
+
+
+def frozen_f_elements(elements: Sequence[str]) -> List[str]:
+    """Elements whose recommended potential (Nd_3, ...) keeps the 4f electrons in the core."""
+    return [element for element in elements if potcar_name(element).endswith("_3")]
 
 
 def potcar_directory(functional: str) -> str:
@@ -131,6 +139,7 @@ class PotcarInfo:
 
 _TITEL = re.compile(r"^\s*TITEL\s*=\s*(.+?)\s*$", re.MULTILINE)
 _ENMAX = re.compile(r"\bENMAX\s*=\s*([-+0-9.Ee]+)")
+_LEXCH = re.compile(r"^\s*LEXCH\s*=\s*(\S+)", re.MULTILINE)
 _ZVAL = re.compile(r"\bZVAL\s*=\s*([-+0-9.Ee]+)")
 
 
@@ -171,11 +180,29 @@ def _set_folders(library: str, lda: bool) -> List[str]:
     return folders
 
 
+def _other_functional(path: str, lda: bool) -> bool:
+    """True when the header names the other functional: PAW_PBE for LDA, a plain PAW for PBE.
+
+    The library may itself be one of the sets, so the folder name alone does not
+    keep PBE potentials out of an LDA run.
+    """
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            head = "".join(line for _, line in zip(range(400), handle))
+    except OSError:
+        return False
+    titel, lexch = _TITEL.search(head), _LEXCH.search(head)
+    kind = titel.group(1).split()[0].upper() if titel else ""
+    if lda:
+        return kind in ("PAW_PBE", "PAW_GGA")
+    return kind in ("PAW", "PAW_LDA") and not (lexch and lexch.group(1).upper() == "PE")
+
+
 def find_potcar(library: str, name: str, functional: str = "PBE") -> Optional[str]:
     lda = str(functional).upper().startswith("LDA")
     for folder in _set_folders(library, lda):
         path = os.path.join(folder, name, "POTCAR")
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not _other_functional(path, lda):
             return path
     return None
 
@@ -183,7 +210,10 @@ def find_potcar(library: str, name: str, functional: str = "PBE") -> Optional[st
 def resolve_library(
     library: str, names: Sequence[str], functional: str = "PBE"
 ) -> Tuple[List[PotcarInfo], List[str]]:
-    """The potentials for ``names`` in order, and the names that were not found."""
+    """The potentials for ``names`` in order, and the names that were not found.
+
+    A potential made for the other functional (PBE or LDA) counts as not found.
+    """
     found: List[PotcarInfo] = []
     missing: List[str] = []
     for name in names:
