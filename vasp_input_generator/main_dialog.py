@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
-from typing import Optional
+import re
+from typing import List, Optional, Tuple
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,8 +37,41 @@ from PySide6.QtWidgets import (
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
 from . import cluster_link, kpath, workflow, writer
-from .cell_model import molecule_charge_and_multiplicity
-from .structure_panel import accept_drop_as_copy, StructurePanel, dropped_cif_path
+from .cell_model import CELL_PROPERTY, molecule_charge_and_multiplicity, sorted_by_species
+from .structure_panel import (
+    SOURCE_MANUAL,
+    SOURCE_MOLECULE,
+    StructurePanel,
+    accept_drop_as_copy,
+    dropped_cif_path,
+)
+
+#: Cells whose atoms are the ones of the molecule open in MoleditPy.
+_MOLECULE_CELLS = ("molecule", "manual", "molecule_cell")
+
+_NUMBER = re.compile(r"\+?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?", re.ASCII)
+_TITEL_ELEMENT = re.compile(r"\s*TITEL\s*=\s*\S+\s+([A-Z][a-z]?)")
+_ICHARG_11 = re.compile(r"(?:^|;)\s*ICHARG\s*=\s*11\b", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_ediff(text: str) -> Optional[float]:
+    """EDIFF as typed, Fortran exponents (1D-6) included; None when VASP could not use it."""
+    text = str(text).strip()
+    if not _NUMBER.fullmatch(text):
+        return None
+    value = float(re.sub("[dD]", "e", text))
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def potcar_species(path: str) -> List[str]:
+    """The elements of a POTCAR file in order, one for each of its TITEL lines."""
+    species = []
+    with open(path, encoding="ascii", errors="replace") as handle:
+        for line in handle:
+            match = _TITEL_ELEMENT.match(line)
+            if match:
+                species.append(match.group(1))
+    return species
 
 
 def _scrolled(widget: QWidget) -> QScrollArea:
@@ -46,6 +81,19 @@ def _scrolled(widget: QWidget) -> QScrollArea:
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setWidget(widget)
     return area
+
+
+class _AtomList:
+    """The atoms of a cell, read like a molecule."""
+
+    def __init__(self, atoms):
+        self._atoms = atoms
+
+    def GetNumAtoms(self):  # noqa: N802 - RDKit naming
+        return len(self._atoms)
+
+    def GetAtomWithIdx(self, index):  # noqa: N802 - RDKit naming
+        return self._atoms[index]
 
 
 class VaspInputDialog(QDialog):
@@ -74,6 +122,12 @@ class VaspInputDialog(QDialog):
         self._updating = False
         self._cell = None
         self._net_charge = 0
+        self._multiplicity = 1
+        self._error = ""  # why there is nothing to write, or "" when there is
+        self._built_files: dict = {}  # what the preview shows and Save writes
+        self._built_molecule = None  # the molecule's state when they were built
+        self._frozen: List[int] = []  # atoms to freeze, numbered in the source molecule
+        self._frozen_atom_count: Optional[int] = None  # the atoms that molecule had
         self._get_molecule = get_molecule
 
         layout = QVBoxLayout(self)
@@ -128,7 +182,6 @@ class VaspInputDialog(QDialog):
 
         self.apply_settings(self.persistent_settings)
         self.structure_panel.changed.connect(self.update_preview)
-        self.update_preview()
 
     # -- tab construction -------------------------------------------------
 
@@ -139,7 +192,21 @@ class VaspInputDialog(QDialog):
         self.coord_combo.addItems(writer.COORD_MODES)
         form.addRow("Coordinates:", self.coord_combo)
         self.selective_check = QCheckBox("Selective dynamics (freeze the atoms selected in MoleditPy)")
-        form.addRow("", self.selective_check)
+        self.selective_check.setToolTip(
+            "The atoms selected in MoleditPy are written as F F F, in every copy of a "
+            "supercell.\n"
+            "They stay frozen when the selection is cleared and when the project is opened "
+            "again.\n"
+            "Select other atoms to replace them; untick this box to free them all. They are "
+            "also forgotten\n"
+            "when the molecule gets another number of atoms or another document is opened."
+        )
+        self.frozen_label = QLabel("")
+        selective_row = QHBoxLayout()
+        selective_row.addWidget(self.selective_check)
+        selective_row.addWidget(self.frozen_label)
+        selective_row.addStretch(1)
+        form.addRow("", selective_row)
         self.title_edit = QLineEdit()
         form.addRow("Title:", self.title_edit)
 
@@ -166,10 +233,11 @@ class VaspInputDialog(QDialog):
         self.encut_spin.setSuffix(" eV")
         form.addRow("ENCUT:", self.encut_spin)
         self.ediff_edit = QLineEdit()
+        self.ediff_edit.setToolTip("Energy convergence of the SCF in eV, e.g. 1e-6 (1D-6 works too).")
         form.addRow("EDIFF:", self.ediff_edit)
         self.ediffg_spin = QDoubleSpinBox()
         self.ediffg_spin.setRange(-10.0, 10.0)
-        self.ediffg_spin.setDecimals(4)
+        self.ediffg_spin.setDecimals(6)
         self.ediffg_spin.setSingleStep(0.01)
         form.addRow("EDIFFG:", self.ediffg_spin)
         self.nsw_spin = QSpinBox()
@@ -387,9 +455,13 @@ class VaspInputDialog(QDialog):
         charge_box = QGroupBox("Charge")
         charge_form = QFormLayout(charge_box)
         self.charge_from_molecule_check = QCheckBox("Use the molecule's formal charge")
+        self.charge_from_molecule_check.setToolTip(
+            "The sum of the formal charges of the cell's atoms: a supercell carries one charge "
+            "per copy. A cell read from a CIF counts as neutral."
+        )
         charge_form.addRow("", self.charge_from_molecule_check)
         self.charge_spin = QSpinBox()
-        self.charge_spin.setRange(-50, 50)
+        self.charge_spin.setRange(-1000, 1000)
         self.charge_spin.setToolTip(
             "Net charge of the cell. NELECT = POTCAR valence electrons - charge is written "
             "when a POTCAR library is set."
@@ -517,7 +589,7 @@ class VaspInputDialog(QDialog):
             shift = QDoubleSpinBox()
             shift.setRange(-1.0, 1.0)
             shift.setSingleStep(0.5)
-            shift.setDecimals(2)
+            shift.setDecimals(6)
             mesh_grid.addWidget(QLabel(f"s{axis}:"), 1, column * 2)
             mesh_grid.addWidget(shift, 1, column * 2 + 1)
             self.kshift_spins.append(shift)
@@ -549,8 +621,9 @@ class VaspInputDialog(QDialog):
 
         hint = QLabel(
             "Gamma-only suits a molecule in a large box. For metals use a dense "
-            "Gamma-centred mesh with Methfessel-Paxton smearing; for a DOS run the "
-            "tetrahedron method is forced."
+            "Gamma-centred mesh with Methfessel-Paxton smearing. The Density of states task "
+            "keeps the smearing chosen on the Calculation tab: for a crystal choose the "
+            "tetrahedron method there. Only the DOS step of a workflow switches to it by itself."
         )
         hint.setWordWrap(True)
         outer.addWidget(hint)
@@ -586,7 +659,13 @@ class VaspInputDialog(QDialog):
     # -- settings ---------------------------------------------------------
 
     def apply_settings(self, settings) -> None:
-        settings = {**writer.default_settings(), **(settings or {})}
+        """Show these settings: the saved ones on opening, or those of a project being loaded."""
+        settings = {
+            "structure_source": SOURCE_MOLECULE,
+            **writer.default_settings(),
+            **(settings or {}),
+        }
+        self._forget_source_molecule()
         self._updating = True
         try:
             self.title_edit.setText(str(settings.get("title", "")))
@@ -643,20 +722,42 @@ class VaspInputDialog(QDialog):
             self.kspacing_spin.setValue(float(settings.get("kspacing", 0.03)))
             self.kpath_spin.setValue(int(settings.get("kpath_points", 40) or 40))
             self.structure_panel.apply_settings(settings)
+            self._frozen = [int(index) for index in settings.get("frozen_indices") or []]
+            self._frozen_atom_count = settings.get("frozen_atom_count")
         finally:
             self._updating = False
-        self.update_preview()
+        self._refresh()
+        self._refresh_later()
+
+    def document_changed(self) -> None:
+        """The host cleared its document: drop everything that belongs to the old molecule."""
+        self._forget_source_molecule()
+        self._forget_frozen_atoms()
+        self._refresh_later()
+
+    def _refresh_later(self) -> None:
+        """Refresh once the host is done: it calls the plugins before it sets the new molecule."""
+        if self.isVisible():
+            QTimer.singleShot(0, self._refresh_if_open)
+
+    def _refresh_if_open(self) -> None:
+        try:
+            if not self.isVisible():
+                return
+        except RuntimeError:  # the dialog was deleted meanwhile
+            return
+        self._refresh()
 
     def read_settings(self) -> dict:
-        try:
-            ediff = float(self.ediff_edit.text())
-        except (TypeError, ValueError):
-            ediff = 1e-6
+        ediff = parse_ediff(self.ediff_edit.text())
+        if ediff is None:  # _refresh reports it; keep the last usable value in the project
+            ediff = self.persistent_settings.get("ediff", 1e-6)
         settings = {
             "title": self.title_edit.text(),
             "coord_mode": self.coord_combo.currentText(),
             "selective_dynamics": self.selective_check.isChecked(),
             "frozen_indices": self._frozen_indices(),
+            "frozen_atom_count": self._frozen_atom_count,
             "task": self.task_combo.currentText(),
             "functional": self.functional_combo.currentText(),
             "encut": self.encut_spin.value(),
@@ -708,61 +809,241 @@ class VaspInputDialog(QDialog):
         settings.update(self.structure_panel.read_settings())
         return settings
 
-    def _frozen_indices(self):
-        if not self.selective_check.isChecked() or self.get_selected_indices is None:
+    # -- the molecule behind the cell -------------------------------------
+
+    def _source_molecule(self):
+        """The molecule the cell is built from: not always the host's live one, which may be
+        the preview (of a supercell, or without the ghost atoms) this dialog put there."""
+        for name in ("source_molecule", "_source_molecule"):
+            getter = getattr(self.structure_panel, name, None)
+            if callable(getter):
+                return getter()
+        return self._live_molecule()
+
+    def _live_molecule(self):
+        return self._get_molecule() if self._get_molecule is not None else None
+
+    def _forget_source_molecule(self) -> None:
+        """Make the panel drop the molecule it remembers, which another document replaces."""
+        forget = getattr(self.structure_panel, "forget_source_molecule", None)
+        if callable(forget):
+            forget()
+        elif hasattr(self.structure_panel, "_source_molecule_snapshot"):
+            self.structure_panel._source_molecule_snapshot = None
+
+    def _forget_frozen_atoms(self) -> None:
+        self._frozen = []
+        self._frozen_atom_count = None
+
+    def _frozen_indices(self) -> List[int]:
+        """The atoms to freeze, numbered in the source molecule.
+
+        A selection replaces the remembered atoms; an empty one keeps them, because a click
+        elsewhere in the editor clears it, and a reopened project starts without one.
+        """
+        if not self.selective_check.isChecked():
+            self._forget_frozen_atoms()
+            return []
+        molecule = self._source_molecule()
+        count = molecule.GetNumAtoms() if molecule is not None else None
+        selected = self._selected_atoms(molecule)
+        if selected:
+            self._frozen, self._frozen_atom_count = selected, count
+        elif self._frozen and count is not None:
+            if self._frozen_atom_count is None and max(self._frozen) < count:
+                self._frozen_atom_count = count  # a project of a version that saved no count
+            elif self._frozen_atom_count != count:
+                self._forget_frozen_atoms()
+        return list(self._frozen)
+
+    def _selected_atoms(self, molecule) -> List[int]:
+        """The host's selection as atom numbers of ``molecule``."""
+        if self.get_selected_indices is None:
             return []
         try:
-            return list(self.get_selected_indices())
+            selected = sorted({int(index) for index in self.get_selected_indices()})
         except Exception as exc:  # pragma: no cover - host API guard
             logging.warning("VASP plugin: could not read the selection: %s", exc)
             return []
+        live = self._live_molecule()
+        if (
+            not selected
+            or molecule is None
+            or live is None
+            or live is molecule
+            or live.GetNumAtoms() == molecule.GetNumAtoms()
+        ):
+            return selected
+        # The live molecule is the preview without the ghost atoms, which shifts the numbers:
+        # go by the editor's atom ids, which the host makes the selection from.
+        editor_id = "_original_atom_id"
+        wanted = set()
+        for index in selected:
+            atom = live.GetAtomWithIdx(index)
+            if atom.HasProp(editor_id):
+                wanted.add(atom.GetIntProp(editor_id))
+        return [
+            index
+            for index in range(molecule.GetNumAtoms())
+            if molecule.GetAtomWithIdx(index).HasProp(editor_id)
+            and molecule.GetAtomWithIdx(index).GetIntProp(editor_id) in wanted
+        ]
+
+    def _molecule_charge_and_multiplicity(self) -> Tuple[int, int]:
+        """Net formal charge and spin multiplicity of the cell's atoms; (0, 1) for a crystal file.
+
+        Summed over the cell, so each copy in a supercell counts and a primitive cell has
+        only its share.
+        """
+        if self._cell is None or self._cell.source not in _MOLECULE_CELLS:
+            return 0, 1
+        molecule = self._source_molecule()
+        if molecule is None:
+            return 0, 1
+        count = molecule.GetNumAtoms()
+        indices = [atom.source_index for atom in self._cell.atoms]
+        if not all(isinstance(index, int) and 0 <= index < count for index in indices):
+            return molecule_charge_and_multiplicity(molecule)
+        return molecule_charge_and_multiplicity(
+            _AtomList([molecule.GetAtomWithIdx(index) for index in indices])
+        )
+
+    def _molecule_state(self):
+        """What the cell takes from the molecule, to tell whether it changed since."""
+        molecule = self._source_molecule()
+        if molecule is None:
+            return None
+        conformer = molecule.GetConformer()
+        atoms = []
+        for index in range(molecule.GetNumAtoms()):
+            position = conformer.GetAtomPosition(index)
+            symbol = molecule.GetAtomWithIdx(index).GetSymbol()
+            atoms.append((symbol, position.x, position.y, position.z))
+        has_property = getattr(molecule, "HasProp", None)
+        recorded = has_property is not None and has_property(CELL_PROPERTY)
+        cell = molecule.GetProp(CELL_PROPERTY) if recorded else ""
+        return atoms, cell, molecule_charge_and_multiplicity(molecule)
+
+    def _is_outdated(self) -> bool:
+        """True when the molecule or the atoms selected in it changed since the last refresh."""
+        if self.structure_panel.source_combo.currentText() not in (SOURCE_MOLECULE, SOURCE_MANUAL):
+            return False
+        try:
+            if self._molecule_state() != self._built_molecule:
+                return True
+            if not self.selective_check.isChecked():
+                return False
+            selected = self._selected_atoms(self._source_molecule())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False
+        return bool(selected) and selected != self._frozen
+
+    def event(self, event) -> bool:
+        """Coming back from the main window: show the molecule as it is now."""
+        handled = super().event(event)
+        if (
+            event.type() == QEvent.Type.WindowActivate
+            and not getattr(self, "_updating", True)
+            and self.isVisible()  # a closed dialog must not draw into the host
+            and self._is_outdated()
+        ):
+            self.update_preview()
+        return handled
 
     # -- preview / output -------------------------------------------------
 
     def update_preview(self, *_args) -> None:
+        """Refresh after an edit; the project counts as modified when a setting changed."""
         if self._updating:
             return
-        settings = self.read_settings()
-        self.persistent_settings.update(settings)
-        if self.mark_modified is not None:
+        before = dict(self.persistent_settings)
+        self._refresh()
+        if self.mark_modified is not None and self.persistent_settings != before:
             try:
                 self.mark_modified()
             except Exception:  # pragma: no cover - host API guard
                 pass
+
+    def _refresh(self) -> None:
+        """Build the cell and every file from the current settings and molecule, and show them."""
+        self._updating = True  # drawing the preview can activate this window again
+        try:
+            self._rebuild()
+            try:
+                self._built_molecule = self._molecule_state()
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                self._built_molecule = None
+        finally:
+            self._updating = False
+
+    def _rebuild(self) -> None:
+        settings = self.read_settings()
+        self.persistent_settings.update(settings)
+        self._built_files = {}
+        self._error = "There is no valid structure to write."
 
         try:
             self._cell = self.structure_panel.build_cell()
         except (ValueError, OSError) as exc:
             self._cell = None
             self.structure_panel.refresh_summary(error=str(exc))
-            self.preview.setPlainText(f"! {exc}")
-            self._show_warnings([])
-            self.save_button.setEnabled(False)
+            self._show_error(str(exc), f"! {exc}")
             return
 
-        self._net_charge = self._molecule_charge()
+        self._net_charge, self._multiplicity = self._molecule_charge_and_multiplicity()
         settings = self._build_settings(settings)
         self.persistent_settings.update(settings)
+        # Belongs to the molecule, not to the project's settings.
+        settings["molecule_multiplicity"] = (
+            self._multiplicity if settings["net_charge"] == self._net_charge else 1
+        )
         self.structure_panel.refresh_summary(self._cell)
         self._refresh_kpath_label()
-        self.task_combo.setEnabled(not workflow.is_workflow(settings))
+        self._refresh_frozen_label(settings)
+        neb = workflow.is_neb(settings)
+        # NEB is a task: with the box disabled there would be no way back from it.
+        self.task_combo.setEnabled(neb or not workflow.is_workflow(settings))
+        notes = []
+        if neb and workflow.is_workflow(settings):
+            notes.append(
+                "The NEB task is written alone: the steps ticked on the Workflow tab are left "
+                "out. Choose another task to get the workflow."
+            )
         try:
-            preview = workflow.preview(workflow.build_files(self._cell, settings))
+            if parse_ediff(self.ediff_edit.text()) is None:
+                raise ValueError(
+                    f"EDIFF must be a positive number such as 1e-6, not '{self.ediff_edit.text()}'."
+                )
+            files = workflow.build_files(self._cell, settings)
+            messages = (
+                notes
+                + workflow.warnings(self._cell, settings)
+                + writer.validate(self._cell, workflow.validation_settings(settings))
+            )
         except (ValueError, OSError) as exc:
-            self.preview.setPlainText(f"! Invalid input: {exc}")
-            self._show_warnings([])
-            self.save_button.setEnabled(False)
+            self._show_error(str(exc), f"! Invalid input: {exc}", notes)
             return
-        self.preview.setPlainText(preview)
-        self._show_warnings(
-            workflow.warnings(self._cell, settings)
-            + writer.validate(self._cell, workflow.validation_settings(settings))
-        )
+        self._error = ""
+        self._built_files = files
+        self._set_preview_text(workflow.preview(files))
+        self._show_warnings(messages)
         self.save_button.setEnabled(True)
 
-    def _build_settings(self, settings: Optional[dict] = None) -> dict:
+    def _show_error(self, error: str, text: str, messages=()) -> None:
+        self._error = error or self._error
+        self._set_preview_text(text)
+        self._show_warnings(messages)
+        self.save_button.setEnabled(False)
+        if self._cell is None:
+            self.frozen_label.setText("")
+
+    def _set_preview_text(self, text: str) -> None:
+        if self.preview.toPlainText() != text:  # else keep the scroll position and selection
+            self.preview.setPlainText(text)
+
+    def _build_settings(self, settings: dict) -> dict:
         """The settings to write with: the molecule's charge filled in when asked for."""
-        settings = dict(settings if settings is not None else self.read_settings())
+        settings = dict(settings)
         if settings.get("charge_from_molecule", True):
             settings["net_charge"] = self._net_charge
             if self.charge_spin.value() != self._net_charge:
@@ -772,8 +1053,18 @@ class VaspInputDialog(QDialog):
         return settings
 
     def _files(self) -> dict:
-        """Every file the dialog would write now, in writing order (ValueError when invalid)."""
-        return workflow.build_files(self._cell, self._build_settings())
+        """Every file of the current preview, in writing order (ValueError when invalid)."""
+        if self._error:
+            raise ValueError(self._error)
+        return dict(self._built_files)
+
+    def _refresh_frozen_label(self, settings: dict) -> None:
+        """Say how many atoms POSCAR freezes; the selection itself is in another window."""
+        text = ""
+        if settings.get("selective_dynamics"):
+            frozen = len(writer.frozen_cell_indices(self._cell, settings))
+            text = f"{frozen} of {len(self._cell.atoms)} atoms frozen"
+        self.frozen_label.setText(text)
 
     def _refresh_kpath_label(self) -> None:
         if self._cell is None:
@@ -785,15 +1076,6 @@ class VaspInputDialog(QDialog):
             text += " (generic)"
         self.kpath_label.setText(text)
 
-    def _molecule_charge(self) -> int:
-        """Net formal charge of the molecule, for the charged-cell warning."""
-        if self._cell is None or self._cell.source != "molecule" or self._get_molecule is None:
-            return 0
-        try:
-            return molecule_charge_and_multiplicity(self._get_molecule())[0]
-        except (ValueError, AttributeError, TypeError):
-            return 0
-
     def _show_warnings(self, messages) -> None:
         if not messages:
             self.warning_label.setVisible(False)
@@ -804,6 +1086,7 @@ class VaspInputDialog(QDialog):
         self.warning_label.setVisible(True)
 
     def copy_preview(self) -> None:
+        self.update_preview()  # the molecule may have changed since the last setting
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self.preview.toPlainText())
@@ -825,15 +1108,21 @@ class VaspInputDialog(QDialog):
 
     def submit_to_cluster(self) -> None:
         """Hand the written files to Job Manager. Writes them first when needed."""
+        self.update_preview()  # the saved files may hold an older molecule
         if self._saved_is_current():
             directory = self._saved_directory
+            if not self._accept_potcar(directory, self._saved_files or {}):
+                return
         else:
             directory = self._write_files(announce=False)
         if directory is None:
             return  # nothing valid to write, or the save was cancelled
+        extra = self._files_to_add(directory)
+        if extra is None:
+            return
         # INCAR goes first for a single run; for a workflow or NEB the run script
         # does, so Job Manager offers to run it with bash.
-        paths = [os.path.join(directory, name) for name in self._saved_files or {}]
+        paths = [os.path.join(directory, name) for name in [*(self._saved_files or {}), *extra]]
         name = os.path.basename(os.path.normpath(directory))
         if not cluster_link.submit_to_cluster(self.parent(), paths, name=name):
             QMessageBox.warning(
@@ -845,11 +1134,51 @@ class VaspInputDialog(QDialog):
             return
         self.close()
 
+    def _files_to_add(self, directory: str) -> Optional[List[str]]:
+        """Files the run needs that the user put into the folder; None to stop the submission."""
+        files = self._saved_files or {}
+        needed = [] if "POTCAR" in files else ["POTCAR"]
+        if _ICHARG_11.search(files.get("INCAR", "")):
+            needed.append("CHGCAR")
+        present = [name for name in needed if os.path.isfile(os.path.join(directory, name))]
+        missing = [name for name in needed if name not in present]
+        if missing:
+            answer = QMessageBox.question(
+                self,
+                "Submit without them?" if len(missing) > 1 else "Submit without it?",
+                f"VASP needs {' and '.join(missing)}, which the folder does not hold:\n{directory}\n\n"
+                "Submit anyway? Choose No to put what is missing there first, then submit again.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        return present
+
+    def _accept_potcar(self, directory: str, files: dict) -> bool:
+        """Ask when a POTCAR already in the folder is not the one this POSCAR needs."""
+        path = os.path.join(directory, "POTCAR")
+        if "POTCAR" in files or self._cell is None or not os.path.isfile(path):
+            return True
+        wanted = [element for element, _ in sorted_by_species(self._cell)[1]]
+        try:
+            found = potcar_species(path)
+        except OSError:
+            found = []
+        if found == wanted:
+            return True
+        holds = f"is for {' '.join(found)}" if found else "names no element (no TITEL line)"
+        answer = QMessageBox.question(
+            self,
+            "POTCAR does not match",
+            f"The POTCAR in this folder {holds}, but POSCAR lists {' '.join(wanted)}. VASP takes "
+            "the elements from POTCAR, so the run would stop or compute the wrong elements. "
+            "The plugin does not replace that file: see POTCAR.readme for how to assemble the "
+            "right one.\n\nContinue anyway?",
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _write_files(self, announce: bool) -> Optional[str]:
         """Ask for a directory and write the inputs. The directory, or None if nothing was written."""
-        if self._cell is None:
-            QMessageBox.warning(self, "VASP Input Generator", "There is no valid structure to write.")
-            return None
+        self.update_preview()  # write the molecule as it is now, not as it was at the last setting
         try:
             files = self._files()
         except (ValueError, OSError) as exc:
@@ -868,6 +1197,8 @@ class VaspInputDialog(QDialog):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return None
+        if not self._accept_potcar(directory, files):
+            return None
 
         try:
             for name, text in files.items():

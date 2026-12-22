@@ -162,6 +162,9 @@ def test_load_handler_pushes_into_an_open_dialog(context):
     applied = {}
 
     class _Dialog:
+        def isVisible(self):
+            return True
+
         def apply_settings(self, settings):
             applied.update(settings)
 
@@ -172,6 +175,9 @@ def test_load_handler_pushes_into_an_open_dialog(context):
 
 def test_load_handler_survives_a_broken_dialog(context):
     class _Dialog:
+        def isVisible(self):
+            return True
+
         def apply_settings(self, settings):
             raise RuntimeError("wrapped C/C++ object deleted")
 

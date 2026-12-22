@@ -120,15 +120,24 @@ def initialize(context):
         return {"settings": dict(current_settings)}
 
     def load_state(data):
+        global _dialog_opened
         if not isinstance(data, dict):
             return
         saved = data.get("settings")
         if isinstance(saved, dict):
+            # From the defaults: a key this project did not save must not stay from the last one.
+            current_settings.clear()
+            current_settings.update(get_default_settings())
             current_settings.update(saved)
+            # Saving the project again must keep them, also when the dialog is never opened.
+            _dialog_opened = True
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:
                 try:
-                    dlg.apply_settings(current_settings)
+                    # A closed dialog stays registered; it would draw its old molecule into
+                    # the project. Opening builds a new one from current_settings.
+                    if dlg.isVisible():
+                        dlg.apply_settings(current_settings)
                 except Exception as exc:  # pragma: no cover - host API guard
                     logging.warning("%s: could not apply loaded state: %s", PLUGIN_NAME, exc)
 
@@ -136,7 +145,12 @@ def initialize(context):
         global _dialog_opened
         dlg = context.get_window(WINDOW_ID)
         if dlg is not None and dlg.isVisible():
-            # Leave an open dialog alone: the user may still be editing.
+            # Keep the settings of an open dialog: the user may still be editing. The
+            # molecule is gone, though.
+            try:
+                dlg.document_changed()
+            except Exception as exc:  # pragma: no cover - host API guard
+                logging.warning("%s: could not refresh the dialog: %s", PLUGIN_NAME, exc)
             return
         current_settings.clear()
         current_settings.update(get_default_settings())

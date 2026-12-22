@@ -53,6 +53,8 @@ def boxes(monkeypatch):
     seen = {"information": [], "warning": []}
     for kind in seen:
         monkeypatch.setattr(QMessageBox, kind, lambda *a, _k=kind, **k: seen[_k].append(a))
+    # These folders hold no POTCAR, which is asked about before the files are handed over.
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     return seen
 
 
