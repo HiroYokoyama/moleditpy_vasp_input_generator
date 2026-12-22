@@ -29,32 +29,40 @@ structure, with a live preview of every file before you save.
   NEB. Dimer and IRC runs take their starting direction from an end structure
   or from the imaginary mode in a frequency run's OUTCAR
 - **INCAR control** — functional (PBE / PBEsol / RPBE / LDA, HSE06 / PBE0 hybrids,
-  SCAN / r2SCAN meta-GGAs), ENCUT, EDIFF/EDIFFG, smearing, dispersion
-  (D2 / D3 / D3-BJ / TS), PREC / ALGO / LREAL / NELM / NCORE, plus a free-text
+  SCAN / r2SCAN meta-GGAs; a hybrid runs with ALGO = Damped unless All is chosen), ENCUT, EDIFF/EDIFFG, smearing, dispersion
+  (D2 / D3 / D3-BJ / TS, with the published D3 parameters written for HSE06 and
+  r2SCAN, which VASP does not hold), PREC / ALGO / LREAL / NELM / NCORE, plus a free-text
   block for anything else
 - **Spin** — collinear, noncollinear or spin-orbit coupling, with initial moments
   typed per species (or a guess); noncollinear MAGMOM is written with three
-  components per atom
+  components per atom. Spin runs write LORBIT = 11 for the moments per atom, and
+  a drawn radical without spin polarisation is flagged
 - **Corrections** — DFT+U (Dudarev) with per-species U values, a dipole
   correction for slabs (IDIPOL=3) or molecules (IDIPOL=4), and the net charge
-  that sets NELECT
+  that sets NELECT. In a charged cell that is not cubic only the energy
+  correction is written, because VASP stops with LDIPOL there
 - **K-points** — Gamma-only, Gamma-centred or Monkhorst-Pack meshes with shifts,
   an automatic mesh from a target reciprocal-space spacing, a line-mode band path
-  chosen from the cell (Setyawan-Curtarolo), or, for a hybrid band structure,
+  chosen from the cell (Setyawan-Curtarolo), or, for a hybrid or meta-GGA band structure,
   the mesh followed by the path at zero weight
 - **Workflows** — relax, then SCF, then band structure and DOS, written as one
   `run_vasp.sh` that runs each step in its own directory and carries the relaxed
   structure and the SCF charge density forward. Submit it to a cluster through
   Job Manager
-- **Selective dynamics** — freeze the atoms currently selected in MoleditPy
+- **Selective dynamics** — freeze the atoms currently selected in MoleditPy, for
+  the molecule in a box or in its typed-in or recorded cell (not for a CIF)
 - **POTCAR** — point it at your own licensed POTCAR library and it assembles
   POTCAR in POSCAR order, checks ENCUT against ENMAX and writes NELECT from ZVAL;
   without a library it writes a ready-to-run `cat` command using the VASP
-  *recommended* PAW set (no POTCAR data ships with the plugin)
+  *recommended* PAW set (no POTCAR data ships with the plugin). For Pr to Lu that
+  is the `_3` potential with the 4f electrons in the core: untick the set for 4f
+  magnetism or a U on 4f
 
 - **Checks** — a warning strip flags the classic mistakes: a molecule sampled
   with a dense k-mesh, k-points across a slab's vacuum, too little vacuum,
-  cut-offs that are too low, a relaxation with zero steps, and charged cells
+  cut-offs that are too low, a relaxation with zero steps, a cell relaxation that
+  would close the vacuum, folded bands of a cell that is not primitive, the
+  tetrahedron method where VASP stops or gives poor forces, and charged cells
 
 - **Charged systems** take their charge from the molecule (or a typed value); NELECT
   is written when the POTCAR library is set

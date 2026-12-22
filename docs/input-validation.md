@@ -56,3 +56,34 @@ step does while the single DOS task stays self-consistent.
 The generated run scripts are executed in the tests with a stub in place of
 VASP, which checks the step folders and the files handed between them, not
 VASP itself. POTCAR tests use synthetic headers; no licensed data is used.
+
+## Corrections after a check against the documentation — 2026-12-22
+
+Read on the VASP wiki and in answers of VASP staff in its forum; nothing here
+was run in VASP.
+
+- Phonon runs: no NCORE ([forum](https://vasp.at/forum/viewtopic.php?p=29792): not
+  supported with IBRION = 5 or 6, nor with LEPSILON) and LREAL = .FALSE.
+- [Meta-GGA bands](https://vasp.at/wiki/Band-structure_calculation_using_meta-GGA_functionals)
+  follow the hybrid recipe: no ICHARG = 11, the path at zero weight.
+  [DFPT](https://vasp.at/wiki/Phonons_from_density-functional-perturbation_theory)
+  is refused with a hybrid or meta-GGA.
+- [DFT-D3](https://vasp.at/wiki/DFT-D3): VASP holds parameters for PBE, RPBE,
+  PBEsol, PBE0 and SCAN; those of HSE06
+  ([BJ](https://vasp.at/forum/viewtopic.php?p=25741),
+  [zero damping](https://vasp.at/forum/viewtopic.php?p=26467)) and r2SCAN
+  ([BJ](https://vasp.at/forum/viewtopic.php?p=33726)) are written. Other pairs warn.
+- [LASPH](https://vasp.at/wiki/LASPH) = .TRUE. for DFT+U, hybrids and noncollinear
+  runs (the sample runs of these kinds had it off); [ISYM](https://vasp.at/wiki/ISYM) is left to VASP (3) for hybrids;
+  LORBIT = 11 for spin runs other than MD, as in fe_scf and au_soc_scf.
+- [LMAXMIX](https://vasp.at/wiki/LMAXMIX) counts every species for ICHARG = 11 and
+  noncollinear runs, and only those with a U for an SCF.
+- [LDIPOL](https://vasp.at/wiki/LDIPOL) is left out for a charged cell that is not
+  cubic; [IDIPOL](https://vasp.at/wiki/IDIPOL) and DIPOL keep the energy correction,
+  whose quadrupole part is
+  [right for cubic cells only](https://vasp.at/wiki/Electrostatic_corrections).
+- [Tetrahedron method](https://vasp.at/wiki/Smearing_technique): refused with a
+  zero-weight path; warnings for forces in metals, for hybrids from scratch, and
+  when the lattice symmetry can leave fewer than four k-points (up to 10x10x10).
+- [Recommended potentials](https://vasp.at/wiki/Choosing_pseudopotentials): the
+  table of potpaw.64, H to Cm.
