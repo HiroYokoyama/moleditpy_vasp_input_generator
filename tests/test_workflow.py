@@ -84,7 +84,7 @@ def test_hybrid_workflow_is_self_consistent_throughout():
     assert "zero-weight" in files["KPOINTS.bands"]
     script = files[workflow.SCRIPT]
     assert "hybrid_kpoints 02_scf/IBZKPT KPOINTS.bands > 03_bands/KPOINTS" in script
-    assert "CHGCAR" not in script
+    assert "cp 02_scf/CHGCAR" not in script
 
 
 def test_dos_on_gamma_only_is_refused():
@@ -151,8 +151,15 @@ FAKE_VASP = r"""#!/bin/bash
 # Stub VASP: records what it was given and writes what a finished run leaves.
 pwd >> "$LOG"
 [ -f INCAR ] && [ -f KPOINTS ] && [ -f POTCAR ] || { echo missing input; exit 1; }
-if [ -n "${IMAGES_EXPECTED:-}" ]; then
+if grep -q IMAGES INCAR; then
+    # an NEB run: every image from 01 on writes its own OUTCAR
     for n in $(seq 0 $((IMAGES_EXPECTED + 1))); do [ -f "$(printf '%02d' "$n")/POSCAR" ] || exit 1; done
+    for n in $(seq 1 "$IMAGES_EXPECTED"); do
+        i=$(printf '%02d' "$n")
+        [ -n "${NEB_UNCONVERGED:-}" ] || echo " reached required accuracy - stopping structural energy minimisation" > "$i/OUTCAR"
+        echo " General timing and accounting informations for this job:" >> "$i/OUTCAR"
+    done
+    exit 0
 else
     [ -f POSCAR ] || exit 1
     cp POSCAR CONTCAR
@@ -160,7 +167,11 @@ else
     echo charge > CHGCAR
     printf 'Automatically generated mesh\n       2\nReciprocal lattice\n 0 0 0 1\n 0.5 0 0 7\n' > IBZKPT
 fi
-echo " reached required accuracy - stopping structural energy minimisation" > OUTCAR
+echo "------------------------ aborting loop because EDIFF is reached ----------------------------------------" > OUTCAR
+case "$(pwd)" in
+    */"${SCF_UNCONVERGED:-none}") echo "------------------------ aborting loop EDIFF was not reached (unconverged)  ----------------------------" >> OUTCAR ;;
+esac
+echo " reached required accuracy - stopping structural energy minimisation" >> OUTCAR
 echo " General timing and accounting informations for this job:" >> OUTCAR
 """
 

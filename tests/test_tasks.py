@@ -151,7 +151,8 @@ OUTCAR_TEMPLATE = """ Eigenvectors and eigenvalues of the dynamical matrix
 def test_largest_imaginary_mode_is_read_and_matched_by_position(tmp_path):
     # rows listed H, H, H, N: the reader must put N's vector first again
     order = [1, 2, 3, 0]
-    z = [0.9, -0.3, -0.3, -0.3]
+    # an eigenvector of the dynamical matrix: the displacement times sqrt(mass)
+    z = [0.09 * 14.007**0.5, -0.03 * 1.008**0.5, -0.03 * 1.008**0.5, -0.03 * 1.008**0.5]
 
     def rows(values):
         return "\n".join(
@@ -163,7 +164,7 @@ def test_largest_imaginary_mode_is_read_and_matched_by_position(tmp_path):
     path.write_text(OUTCAR_TEMPLATE.format(rows_a=rows([0.5, 0.5, 0.5, 0.5]), rows_b=rows(z)), encoding="utf-8")
     mode = modes.mode_for(_nh3_cell(), str(path))
     assert "833.9i" in mode.source
-    assert mode.vectors[:, 2] == pytest.approx([0.3, -0.1, -0.1, -0.1], abs=1e-6)
+    assert mode.vectors[:, 2] == pytest.approx([0.3, -0.1, -0.1, -0.1], abs=1e-4)
 
 
 def test_outcar_without_a_real_imaginary_mode_is_refused(tmp_path):

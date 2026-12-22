@@ -12,21 +12,25 @@ what each step needs into them:
 - after a relaxation, its CONTCAR is the POSCAR of every later step;
 - bands and DOS read the SCF's CHGCAR (ICHARG = 11) and the bands run walks
   the line-mode path; DOS uses a denser mesh with the tetrahedron method;
-- with a hybrid functional the density cannot be held fixed, so bands and DOS
-  are self-consistent runs of their own (started from scratch, as the Si HSE06
-  band run this was checked against). The bands run's KPOINTS is rebuilt from
-  the SCF's IBZKPT plus the path at weight 0.
+- with a hybrid functional or a meta-GGA the density cannot be held fixed, so
+  bands and DOS are self-consistent runs of their own (started from scratch, as
+  the Si HSE06 band run this was checked against). The bands run's KPOINTS is
+  rebuilt from the SCF's IBZKPT plus the path at weight 0.
 
 Each step's outputs stay in its directory under VASP's own names, which is
 what the VASP Result Analyzer reads.
 
 An NEB band (``IMAGES``) is one VASP run over directories 00 .. N+1 with
 INCAR, KPOINTS and POTCAR in the parent; the images are written as
-``POSCAR.00`` ... and the script moves each into its directory.
+``POSCAR.00`` ... and the script moves each into its directory. VASP does not
+compute the two end points itself, so the script runs them first, as single
+points with ``INCAR.endpoint``: without them the band has no barrier.
 """
 
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -37,6 +41,10 @@ from .cell_model import Cell, CellAtom, looks_like_slab, sorted_by_species
 OPTIMIZE_CHOICES = ("None", "Relax ions", "Relax ions + cell")
 NEB_TASK = writer.NEB_TASK
 SCRIPT = "run_vasp.sh"
+#: INCAR tags that differ from step to step, so one typed for all of them breaks a step.
+STEP_TAGS = ("ICHARG", "IBRION", "NSW", "ISIF", "LCHARG", "IMAGES")
+#: INCAR tags of the band that the single points of its two ends must not have.
+BAND_TAGS = ("IMAGES", "SPRING", "IBRION", "NSW", "LCLIMB", "ICHAIN", "IOPT")
 
 WORKFLOW_DEFAULTS: Dict[str, object] = {
     "wf_optimize": "None",
@@ -99,6 +107,19 @@ def _step_settings(settings: Dict, **changes) -> Dict:
     return step
 
 
+def _neb_processes(opts: Dict, count: int) -> int:
+    """The default number of MPI processes: the largest multiple of the images it holds."""
+    return max(1, int(opts["wf_np"]) // count) * count
+
+
+def _endpoint_extras(text: str) -> str:
+    """The additional tags without those of the band, for the single points of its ends."""
+    tags = writer._extra_tags(text)
+    if not any(key in tags for key in BAND_TAGS):
+        return text
+    return "\n".join(f"{key} = {value}" for key, value in tags.items() if key not in BAND_TAGS)
+
+
 # --------------------------------------------------------------------------
 # multi-step workflow
 # --------------------------------------------------------------------------
@@ -111,9 +132,15 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
     opts = options(settings)
     notes: List[str] = []
     if is_neb(settings):
+        count = max(1, int(opts["neb_images"]))
         notes.append(
-            f"The NEB run uses {int(opts['neb_images'])} images: start it with a multiple of "
-            f"{int(opts['neb_images'])} MPI processes (the script checks)."
+            f"The NEB run uses {count} images: start it with a multiple of {count} MPI processes "
+            f"(the script checks; it takes {_neb_processes(opts, count)} when neither NP nor the "
+            "scheduler sets them)."
+        )
+        notes.append(
+            "Relax both end structures first: they stay fixed, and the barrier is measured from "
+            "them. The script computes their energies (INCAR.endpoint) before the band."
         )
         if not str(settings.get("mode_source") or "").strip():
             notes.append("Choose the NEB end structure (mode source) on the Calculation tab.")
@@ -122,7 +149,27 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
         f"Workflow: the Task setting is replaced by the steps in {SCRIPT}; each step runs in "
         "its own directory."
     )
+    if opts["wf_optimize"] != "None":
+        # The dialog checks the SCF step's settings; add what only the relaxation gets wrong.
+        # The dialog also checks the structure itself, comparing every pair of atoms; that takes
+        # a second in a large cell and is skipped above 500 atoms, hence the repeated ones.
+        many = replace(cell, atoms=tuple(cell.atoms) * (500 // max(1, len(cell.atoms)) + 1))
+        checked = validation_settings(settings)
+        known = set(writer.validate(many, checked))
+        relax = {**checked, "task": opts["wf_optimize"]}
+        notes += [
+            f"Relaxation step: {message}"
+            for message in writer.validate(many, relax)
+            if message not in known
+        ]
     if opts["wf_bands"]:
+        cells = writer.folded_cells(cell)
+        if cells > 1:
+            notes.append(
+                f"This cell holds {cells} primitive cells, so the bands are folded {cells} times "
+                "and the k-point labels are those of this cell, not of the crystal. Tick "
+                "'Reduce to the primitive cell' on the Structure tab for the usual band structure."
+            )
         path = kpath.path_for(cell)
         if not path.standard:
             notes.append(
@@ -134,10 +181,17 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
             "The relaxed CONTCAR becomes the POSCAR of every later step; k paths and meshes "
             "keep the starting cell's fractional coordinates."
         )
-    if (opts["wf_bands"] or opts["wf_dos"]) and writer.is_hybrid(settings):
+    if (opts["wf_bands"] or opts["wf_dos"]) and writer.needs_scf_bands(settings):
         notes.append(
-            "Hybrid bands and DOS are self-consistent runs of their own (the density cannot "
-            "be fixed), so each costs about as much as the SCF."
+            "Hybrid and meta-GGA bands and DOS are self-consistent runs of their own (the density "
+            "cannot be fixed), so each costs about as much as the SCF."
+        )
+    if opts["wf_dos"] and writer.is_hybrid(settings) and "ISMEAR" not in writer._extra_tags(
+        str(settings.get("extra_incar") or "")
+    ):
+        notes.append(
+            f"The hybrid DOS is written with Gaussian smearing (SIGMA = {float(settings['sigma']):g} "
+            "eV broadens the peaks): the tetrahedron method tends not to converge with ALGO = Damped."
         )
     return notes
 
@@ -145,6 +199,14 @@ def warnings(cell: Cell, settings: Optional[Dict]) -> List[str]:
 def _check(cell: Cell, settings: Dict, opts: Dict) -> None:
     if opts["wf_dos"] and _mesh_mode(settings) == "Gamma-only":
         raise ValueError("A DOS needs a k-point mesh; choose a mesh on the K-points tab.")
+    typed = writer._extra_tags(str(settings.get("extra_incar") or ""))
+    owned = [key for key in STEP_TAGS if key in typed]
+    if owned:
+        raise ValueError(
+            f"Remove {', '.join(owned)} from the additional INCAR tags: the workflow sets "
+            f"{'it' if len(owned) == 1 else 'them'} for each step, and one value for every step "
+            "would give wrong bands or DOS."
+        )
 
 
 def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
@@ -155,7 +217,7 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str
     _, counts = sorted_by_species(cell)
     found, missing = writer.potcar_set(cell, settings)
     potcars = found if found and not missing else []
-    hybrid = writer.is_hybrid(settings)
+    own_scf = writer.needs_scf_bands(settings)
     mesh_mode = _mesh_mode(settings)
     scf_gamma = mesh_mode == "Gamma-only"
 
@@ -186,12 +248,12 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str
         band = _step_settings(
             base,
             task="Band structure (non-SCF)",
-            kpoint_mode=writer.ZERO_WEIGHT if hybrid else writer.LINE_MODE,
+            kpoint_mode=writer.ZERO_WEIGHT if own_scf else writer.LINE_MODE,
             lcharg=False,
             lwave=False,
             kpath_points=points,
         )
-        if hybrid:
+        if own_scf:
             band["kmesh"] = list(writer._effective_mesh(cell, base))
         if writer._effective_ismear(band) < -1:
             band["smearing"] = writer.SMEARING[0]
@@ -211,11 +273,13 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str
             kpoint_mode="Gamma-centred mesh",
             kmesh=_dos_mesh(cell, settings, int(opts["wf_dos_factor"])),
             kshift=[0.0, 0.0, 0.0],
-            smearing="Tetrahedron + Blochl (ISMEAR=-5)",
+            # Damped minimisation (hybrids) needs a variational smearing: VASP warns
+            # that it tends to fail with the tetrahedron method.
+            smearing=writer.SMEARING[0] if writer.is_hybrid(settings) else writer.SMEARING[3],
             lcharg=False,
             lwave=False,
         )
-        if not hybrid:
+        if not own_scf:
             dos["_overrides"] = [("ICHARG", 11)]
         steps.append(
             {
@@ -223,13 +287,15 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str
                 "dir": "04_dos",
                 "settings": dos,
                 "gamma": False,
-                "note": "DOS on a {}x{}x{} mesh (tetrahedron)".format(*dos["kmesh"]),
+                "note": "DOS on a {}x{}x{} mesh ({})".format(
+                    *dos["kmesh"], "tetrahedron" if writer._effective_ismear(dos) < -1 else "smearing"
+                ),
             }
         )
 
     # CHGCAR keeps only the on-site density up to the SCF's LMAXMIX, so a run
     # reading it with a higher LMAXMIX needs the SCF to have written that much.
-    readers = [s["settings"] for s in steps if s["name"] in ("bands", "dos") and not hybrid]
+    readers = [s["settings"] for s in steps if s["name"] in ("bands", "dos") and not own_scf]
     level = max([writer._lmaxmix({**r, "task": "Band structure (non-SCF)"}, counts) for r in readers] or [2])
     if level > 2:
         for step in steps:
@@ -249,12 +315,11 @@ def build_workflow(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str
     if potcars:
         files["POTCAR"] = potentials.assemble_potcar(potcars)
     files["POTCAR.readme"] = writer.build_potcar_notes(cell, settings, found, missing)
-    files[SCRIPT] = _workflow_script(settings, opts, steps, hybrid)
+    files[SCRIPT] = _workflow_script(opts, steps, own_scf)
     return files
 
 
-def _common_header(settings: Dict, opts: Dict, title: str, lines_after: List[str]) -> List[str]:
-    np_default = max(1, int(opts["wf_np"]))
+def _common_header(np_default: int, title: str, lines_after: List[str]) -> List[str]:
     return [
         "#!/bin/bash",
         f"# {title}, written by the MoleditPy VASP Input Generator.",
@@ -270,6 +335,8 @@ def _common_header(settings: Dict, opts: Dict, title: str, lines_after: List[str
         "VASP_STD=${VASP_STD:-vasp_std}",
         "VASP_GAM=${VASP_GAM:-vasp_gam}",
         "VASP_NCL=${VASP_NCL:-vasp_ncl}",
+        "# ALLOW_UNCONVERGED=1 goes on after a run that did not converge.",
+        "ALLOW_UNCONVERGED=${ALLOW_UNCONVERGED:-0}",
         "",
         'if [ ! -s POTCAR ]; then',
         '    echo "Stopped: POTCAR is missing; see POTCAR.readme for how to assemble it." >&2',
@@ -278,36 +345,96 @@ def _common_header(settings: Dict, opts: Dict, title: str, lines_after: List[str
     ]
 
 
-def _workflow_script(settings: Dict, opts: Dict, steps: List[Dict], hybrid: bool) -> str:
+#: Shell functions of both scripts.
+_FUNCTIONS = [
+    "",
+    "# clean <directory>: put away what an earlier run left there, so that VASP cannot",
+    "# start from it and a run that fails cannot be taken for a finished one.",
+    "clean() {",
+    '    rm -f "$1/WAVECAR" "$1/CHGCAR"',
+    "    for f in OUTCAR CONTCAR; do",
+    '        if [ -f "$1/$f" ]; then mv -f "$1/$f" "$1/$f.old"; fi',
+    "    done",
+    "}",
+    "",
+    "# unconverged <message>: stop, unless ALLOW_UNCONVERGED=1.",
+    "unconverged() {",
+    '    if [ "$ALLOW_UNCONVERGED" = 1 ]; then',
+    '        echo "Warning: $1" >&2',
+    "    else",
+    '        echo "Stopped: $1 (ALLOW_UNCONVERGED=1 goes on anyway)" >&2',
+    "        exit 1",
+    "    fi",
+    "}",
+    "",
+    "# finished <directory>: stop unless OUTCAR reports the run finished.",
+    "finished() {",
+    '    if ! grep -q "General timing" "$1/OUTCAR" 2>/dev/null; then',
+    '        echo "Stopped: $1/OUTCAR does not report a finished run" >&2',
+    "        exit 1",
+    "    fi",
+    "}",
+    "",
+    "# scf_converged <directory>: VASP also ends normally when the electronic loop gives up",
+    "# at NELM steps; the last loop is the one whose energy and density are used.",
+    "scf_converged() {",
+    '    ! grep "aborting loop" "$1/OUTCAR" | tail -n 1 | grep -Eq "EDIFF was not reached|hard stop"',
+    "}",
+]
+
+
+def _workflow_script(opts: Dict, steps: List[Dict], own_scf: bool) -> str:
     width = max(len(step["dir"]) for step in steps)
-    plan = ["# Every step runs in its own directory, in order; the script stops at the", "# first step that fails.", "#"]
+    plan = ["# Every step runs in its own directory, in order; the script stops at the", "# first step that fails or does not converge.", "#"]
     plan += [f"#   bash {SCRIPT}        (or submit it with Job Manager as a Bash script)", "#"]
     for step in steps:
         plan.append(f"#   {step['dir']:<{width}}  {step['note']}")
-    lines = _common_header(settings, opts, "VASP workflow", plan)
+    plan += [
+        "#",
+        "# Running it again starts every step from the beginning, with the POSCAR, POTCAR,",
+        "# INCAR.* and KPOINTS.* of this directory: edit those, not the copies in the step",
+        "# directories. There WAVECAR and CHGCAR of the earlier run are removed, OUTCAR and",
+        "# CONTCAR are kept as OUTCAR.old and CONTCAR.old, and the rest is overwritten.",
+    ]
+    if any(step["name"] == "relax" for step in steps):
+        plan += [
+            "# To continue a relaxation that ran out of steps or time, first copy where it got to:",
+            "#   cp 01_relax/CONTCAR POSCAR",
+        ]
+    lines = _common_header(max(1, int(opts["wf_np"])), "VASP workflow", plan)
+    lines += _FUNCTIONS
     lines += [
         "",
-        "# run_step <directory> <step name> <executable>: copy the inputs in, run VASP,",
-        "# and stop unless OUTCAR reports the run finished.",
+        "# new_step <directory> <step name>: its directory with this run's POSCAR and KPOINTS.",
+        "new_step() {",
+        '    mkdir -p "$1"',
+        '    clean "$1"',
+        '    cp "$GEOMETRY" "$1/POSCAR"',
+        '    cp "KPOINTS.$2" "$1/KPOINTS"',
+        "}",
+        "",
+        "# run_step <directory> <step name> <executable>: copy INCAR and POTCAR in, run VASP,",
+        "# and stop unless OUTCAR reports a finished, converged run.",
         "run_step() {",
         "    local dir=$1 name=$2 exe=$3",
-        '    mkdir -p "$dir"',
         '    cp "INCAR.$name" "$dir/INCAR"',
-        '    [ -f "$dir/KPOINTS" ] || cp "KPOINTS.$name" "$dir/KPOINTS"',
-        '    [ -f "$dir/POSCAR" ] || cp "$GEOMETRY" "$dir/POSCAR"',
         '    cp POTCAR "$dir/POTCAR"',
         "    echo \"$(date '+%Y-%m-%d %H:%M:%S')  $dir: $exe\"",
         '    if ! (cd "$dir" && $MPI $exe > vasp.out 2>&1); then',
         '        echo "Stopped: VASP failed in $dir; see $dir/vasp.out" >&2',
         "        exit 1",
         "    fi",
-        '    if ! grep -q "General timing" "$dir/OUTCAR" 2>/dev/null; then',
-        '        echo "Stopped: $dir/OUTCAR does not report a finished run" >&2',
-        "        exit 1",
+        '    finished "$dir"',
+        '    if ! scf_converged "$dir"; then',
+        '        if [ "$name" = bands ] || [ "$name" = dos ]; then',
+        '            LATE="$LATE $dir"  # no later step reads it: finish the others, then report',
+        "        else",
+        '            unconverged "the electronic loop in $dir ended without reaching EDIFF"',
+        "        fi",
         "    fi",
         "}",
     ]
-    if hybrid and any(step["name"] == "bands" for step in steps):
+    if own_scf and any(step["name"] == "bands" for step in steps):
         lines += [
             "",
             "# hybrid_kpoints <IBZKPT> <template>: the SCF's irreducible points with their",
@@ -319,13 +446,13 @@ def _workflow_script(settings: Dict, opts: Dict, steps: List[Dict], hybrid: bool
             "               for (i = 1; i <= m; i++) print mesh[i]; for (i = 1; i <= p; i++) print path[i] }' \"$1\" \"$2\"",
             "}",
         ]
-    lines += ["", 'echo "Workflow started on $(hostname), $NP MPI processes"', "GEOMETRY=POSCAR"]
+    lines += ["", 'echo "Workflow started on $(hostname), $NP MPI processes"', "GEOMETRY=POSCAR", 'LATE=""']
     for step in steps:
         exe = _executable(step["settings"], step["gamma"])
         name, directory = step["name"], step["dir"]
+        lines += ["", f"new_step {directory} {name}"]
         if name in ("bands", "dos"):
-            lines.append(f"mkdir -p {directory}")
-            if hybrid:
+            if own_scf:
                 if name == "bands":
                     lines.append(f"hybrid_kpoints 02_scf/IBZKPT KPOINTS.bands > {directory}/KPOINTS")
             else:
@@ -334,12 +461,18 @@ def _workflow_script(settings: Dict, opts: Dict, steps: List[Dict], hybrid: bool
         if name == "relax":
             lines += [
                 'if ! grep -q "reached required accuracy" 01_relax/OUTCAR; then',
-                '    echo "Stopped: the relaxation did not converge within NSW steps; see 01_relax" >&2',
-                "    exit 1",
+                '    unconverged "the relaxation in 01_relax did not converge within NSW steps; to continue it, cp 01_relax/CONTCAR POSCAR and run again"',
                 "fi",
                 "GEOMETRY=01_relax/CONTCAR",
             ]
-    lines += ["echo \"$(date '+%Y-%m-%d %H:%M:%S')  Workflow finished\"", ""]
+    lines += [
+        "",
+        'if [ -n "$LATE" ]; then',
+        '    unconverged "every step ran, but the electronic loop ended without reaching EDIFF in$LATE"',
+        "fi",
+        "echo \"$(date '+%Y-%m-%d %H:%M:%S')  Workflow finished\"",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -355,8 +488,13 @@ def build_neb(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
     source = str(settings.get("mode_source") or "").strip()
     if not source:
         raise ValueError("An NEB run needs an end structure: choose it as the mode source.")
-    if "OUTCAR" in source.upper():
+    if "OUTCAR" in os.path.basename(source).upper():
         raise ValueError("The NEB end must be a structure (POSCAR, CONTCAR or CIF), not an OUTCAR.")
+    if "IMAGES" in writer._extra_tags(str(settings.get("extra_incar") or "")):
+        raise ValueError(
+            "Remove IMAGES from the additional INCAR tags: set the number of NEB images on the "
+            "Workflow tab, which also makes the image folders."
+        )
     end = modes.read_end_structure(source)
     frames = modes.images(cell, end, count)
     _, counts = sorted_by_species(cell)
@@ -364,8 +502,19 @@ def build_neb(cell: Cell, settings: Optional[Dict] = None) -> Dict[str, str]:
     potcars = found if found and not missing else []
 
     base = _step_settings(settings, mode_source="")
+    # The same settings as the band, so that the energies compare.
+    endpoint = _step_settings(
+        base,
+        task="Single point (SCF)",
+        extra_incar=_endpoint_extras(str(settings.get("extra_incar") or "")),
+        _overrides=[("ISYM", 0)],
+    )
+    errors = writer.input_errors(cell, base)
+    if errors:
+        raise ValueError(" ".join(errors))
     files: Dict[str, str] = {SCRIPT: ""}
     files["INCAR"] = writer.build_incar(base, counts, cell, potcars)
+    files["INCAR.endpoint"] = writer.build_incar(endpoint, counts, cell, potcars)
     files["KPOINTS"] = writer.build_kpoints(cell, base)
     for index, fract in enumerate(frames):
         files[f"POSCAR.{index:02d}"] = writer.build_poscar(_with_fract(cell, fract), base)
@@ -389,13 +538,27 @@ def _with_fract(cell: Cell, fract) -> Cell:
 
 def _neb_script(settings: Dict, opts: Dict, count: int, gamma_only: bool) -> str:
     last = count + 1
+    exe = _executable(settings, gamma_only)
     plan = [
         f"# One NEB run over {count} images: directories 00 (start) to {last:02d} (end),",
-        "# with INCAR, KPOINTS and POTCAR in this directory.",
+        "# with INCAR, KPOINTS and POTCAR in this directory. The two ends are computed",
+        f"# first, as single points in 00 and {last:02d} (INCAR.endpoint): VASP keeps them fixed",
+        "# and does not compute them itself, and the barrier needs their energies. Relax",
+        "# both structures before you make the band.",
         "#",
         f"#   bash {SCRIPT}        (or submit it with Job Manager as a Bash script)",
+        "#",
+        "# ENDPOINTS=0 skips the two ends, for example when their finished runs are in",
+        f"# 00 and {last:02d} already; the files there are then left alone.",
+        "#",
+        "# Running it again starts from the POSCAR.* of this directory. In the image",
+        "# directories WAVECAR and CHGCAR of the earlier run are removed, and OUTCAR and",
+        "# CONTCAR are kept as OUTCAR.old and CONTCAR.old. To continue a band that ran out",
+        "# of steps or time, first copy where it got to, for each image between the ends:",
+        "#   cp 01/CONTCAR POSCAR.01",
     ]
-    lines = _common_header(settings, opts, "VASP NEB run", plan)
+    lines = _common_header(_neb_processes(opts, count), "VASP NEB run", plan)
+    lines += ["ENDPOINTS=${ENDPOINTS:-1}", *_FUNCTIONS]
     lines += [
         "",
         f"if [ $((NP % {count})) -ne 0 ]; then",
@@ -405,12 +568,36 @@ def _neb_script(settings: Dict, opts: Dict, count: int, gamma_only: bool) -> str
         f"for n in $(seq 0 {last}); do",
         "    i=$(printf '%02d' \"$n\")",
         '    mkdir -p "$i"',
+        f'    if [ "$ENDPOINTS" != 0 ] || {{ [ "$n" -ne 0 ] && [ "$n" -ne {last} ]; }}; then',
+        '        clean "$i"',
+        "    fi",
         '    cp "POSCAR.$i" "$i/POSCAR"',
         "done",
+        "",
+        'if [ "$ENDPOINTS" != 0 ]; then',
+        f"    for i in 00 {last:02d}; do",
+        '        cp INCAR.endpoint "$i/INCAR"',
+        '        cp KPOINTS POTCAR "$i/"',
+        "        echo \"$(date '+%Y-%m-%d %H:%M:%S')  end point $i\"",
+        f'        if ! (cd "$i" && $MPI {exe} > vasp.out 2>&1); then',
+        '            echo "Stopped: VASP failed in $i; see $i/vasp.out" >&2',
+        "            exit 1",
+        "        fi",
+        '        finished "$i"',
+        '        if ! scf_converged "$i"; then',
+        '            unconverged "the electronic loop of end point $i ended without reaching EDIFF"',
+        "        fi",
+        "    done",
+        "fi",
+        "",
         "echo \"$(date '+%Y-%m-%d %H:%M:%S')  NEB started on $(hostname), $NP MPI processes\"",
-        f"if ! $MPI {_executable(settings, gamma_only)} > vasp.out 2>&1; then",
+        f"if ! $MPI {exe} > vasp.out 2>&1; then",
         '    echo "Stopped: VASP failed; see vasp.out" >&2',
         "    exit 1",
+        "fi",
+        "finished 01",
+        'if ! grep -q "reached required accuracy" 01/OUTCAR; then',
+        '    unconverged "the band did not converge within NSW steps, so its barrier is not final; the head of this script says how to continue it"',
         "fi",
         "echo \"$(date '+%Y-%m-%d %H:%M:%S')  NEB finished\"",
         "",
