@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtWidgets import QWidget  # noqa: E402
+from PySide6.QtWidgets import QDialog, QWidget  # noqa: E402
 
 import vasp_input_generator as plugin  # noqa: E402
 
@@ -58,6 +58,19 @@ def _close(context):
         dialog.deleteLater()
 
 
+# The dialog holds the last reference to its parent here, unlike in the host; a parent
+# freed while its dialog is being deleted crashes PySide6.
+_WINDOWS = []
+
+
+def _close_children(window):
+    """Without a context nothing else knows the dialog; left open, it would react to later tests."""
+    _WINDOWS.append(window)
+    for dialog in window.findChildren(QDialog):
+        dialog.close()
+        dialog.deleteLater()
+
+
 # -- opening ----------------------------------------------------------------
 
 
@@ -68,6 +81,7 @@ def test_open_dialog_without_a_context_still_opens(clean_plugin):
     window = _HostWindow(mol=_FakeMol(["H"], [[0.0, 0.0, 0.0]]))
     plugin._open_dialog(window)
     assert plugin._dialog_opened is True
+    _close_children(window)
 
 
 def test_open_dialog_registers_the_window(clean_plugin):
@@ -130,6 +144,7 @@ def test_the_dialog_falls_back_to_the_main_window_molecule(clean_plugin):
     plugin._open_dialog(window)
     # the dialog keeps the closure it was built with
     assert window.current_mol is molecule
+    _close_children(window)
 
 
 def test_editing_marks_the_project_modified(clean_plugin):

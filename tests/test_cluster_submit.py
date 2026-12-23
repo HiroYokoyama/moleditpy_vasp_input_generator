@@ -58,6 +58,11 @@ def boxes(monkeypatch):
     return seen
 
 
+# A dropped parent would delete its dialog; held by the dialog itself, it would
+# be deleted while the dialog is being deleted, which crashes PySide6.
+_PARENTS = []
+
+
 def _dialog(mw):
     mol = _FakeMol(["O", "H", "H"], [[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
     dlg = VaspInputDialog(
@@ -66,7 +71,7 @@ def _dialog(mw):
         get_molecule=lambda: mol,
         get_selected_indices=lambda: [0],
     )
-    dlg.test_parent = mw  # a dropped parent would delete the dialog with it
+    _PARENTS.append(mw)
     return dlg
 
 

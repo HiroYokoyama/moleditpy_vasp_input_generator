@@ -100,7 +100,7 @@ def editor():
 
 @pytest.fixture
 def open_dialog(qapp):
-    dialogs = []
+    dialogs, parents = [], []
 
     def build(editor, settings=None, parent=None):
         dlg = VaspInputDialog(
@@ -110,7 +110,7 @@ def open_dialog(qapp):
             get_selected_indices=lambda: list(editor.selected),
             mark_modified=editor.mark,
         )
-        dlg.test_parent = parent  # a dropped parent would delete the dialog with it
+        parents.append(parent)  # a dropped parent would delete the dialog with it
         dialogs.append(dlg)
         return dlg
 
