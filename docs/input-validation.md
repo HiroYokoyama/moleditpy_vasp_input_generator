@@ -87,3 +87,9 @@ was run in VASP.
   when the lattice symmetry can leave fewer than four k-points (up to 10x10x10).
 - [Recommended potentials](https://vasp.at/wiki/Choosing_pseudopotentials): the
   table of potpaw.64, H to Cm.
+- Machine-learned force fields: VASP 6.5.1 stops ML_MODE = train with ISIF = 0, the
+  default of an MD run, so ISIF = 2 is written with ML_LMLFF.
+- A GW algorithm typed in the additional tags: no NCORE
+  ([forum](https://vasp.at/forum/viewtopic.php?p=26204)), and no NELM, which counts the
+  GW iterations [up to VASP 6.2](https://vasp.at/wiki/Practical_guide_to_GW_calculations).
+  ISYM is left to VASP (3), as for hybrids. CHI and ACFDT/RPA runs get no NCORE either.

@@ -754,14 +754,15 @@ def build_incar(
     tags = _merge(tags, list(settings.get("_overrides") or []))
     tags.append(("LWAVE", ".TRUE." if settings.get("lwave") else ".FALSE."))
     tags.append(("LCHARG", ".TRUE." if settings.get("lcharg") else ".FALSE."))
-    ncore = int(settings.get("ncore", 0) or 0)
-    if ncore > 1 and settings.get("task") not in PHONON_TASKS:
-        # Phonon runs change the k-point set on the way, which VASP refuses
-        # with more than one core per band.
-        tags.append(("NCORE", ncore))
-
     extra = str(settings.get("extra_incar") or "").strip()
     extra_tags = _extra_tags(extra)
+    ncore = int(settings.get("ncore", 0) or 0)
+    if ncore > 1 and not _refuses_ncore(settings, extra_tags):
+        tags.append(("NCORE", ncore))
+    if _is_true(extra_tags.get("ML_LMLFF")) and "ISIF" not in {key for key, _ in tags}:
+        # The default for MD is 0, and VASP refuses to train without the stress.
+        tags.append(("ISIF", 2))
+
     # Emit one definition per tag: an extra setting replaces its generated one,
     # and the one that is another name for the same choice.
     replaced = set(extra_tags)
@@ -771,6 +772,10 @@ def build_incar(
         replaced |= {"ALGO", "TIME"}
     elif "ALGO" in replaced and not extra_tags["ALGO"].upper().startswith("D"):
         replaced.add("TIME")  # written for ALGO = Damped only
+    if _runs_gw(extra_tags):
+        replaced.add("NELM")  # counts the GW iterations up to VASP 6.2
+    if isym == 2 and (_runs_gw(extra_tags) or _is_true(extra_tags.get("LHFCALC"))):
+        replaced.add("ISYM")  # VASP's default is 3 here, as for the hybrids of the menu
     lines = [_assignment(key, value) for key, value in tags if key not in replaced]
     if extra:
         lines.append("")
@@ -864,6 +869,26 @@ def _extra(settings: Dict) -> Dict[str, str]:
     return _extra_tags(str(settings.get("extra_incar") or ""))
 
 
+def _is_true(value: Optional[str]) -> bool:
+    return str(value or "").strip().lstrip(".")[:1].upper() == "T"
+
+
+def _typed_algo(extra: Dict[str, str]) -> str:
+    return extra.get("ALGO", "").upper()
+
+
+def _runs_gw(extra: Dict[str, str]) -> bool:
+    """True for a GW algorithm in the additional tags (EVGW0, QPGW, G0W0R, ...)."""
+    return re.search("GW|G0W0", _typed_algo(extra)) is not None
+
+
+def _refuses_ncore(settings: Dict, extra: Dict[str, str]) -> bool:
+    """Phonon, GW, RPA and response runs, which VASP does not support with NCORE above 1."""
+    ibrion = extra.get("IBRION")
+    phonons = settings.get("task") in PHONON_TASKS if ibrion is None else ibrion in ("5", "6", "7", "8")
+    return phonons or _runs_gw(extra) or _typed_algo(extra).startswith(("CHI", "ACFDT", "RPA"))
+
+
 def _effective_ismear(settings: Dict) -> int:
     value = _extra(settings).get("ISMEAR")
     return int(value) if value is not None else _smearing_tags(settings)[0][1]
@@ -877,6 +902,16 @@ def _effective_encut(settings: Dict) -> float:
 
 
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
+    extra = _extra(settings)
+    if (
+        _is_true(extra.get("ML_LMLFF"))
+        and extra.get("ML_MODE", "").strip("'\"").lower() == "train"
+        and extra.get("ISIF") in ("0", "1")
+    ):
+        return [
+            f"VASP does not train a force field (ML_MODE = train) with ISIF = {extra['ISIF']}, because "
+            "it needs the stress; remove ISIF from the additional tags or set 2."
+        ]
     if settings.get("task") in MODE_TASKS and str(settings.get("mode_source") or "").strip():
         try:
             starting_mode(cell, settings)
@@ -1174,8 +1209,12 @@ def validate(cell: Cell, settings: Optional[Dict] = None, net_charge: int = 0) -
             "NPT lets the cell shrink and shear; a molecule in a box or a slab with vacuum "
             "would collapse its vacuum. Use NVT or NVE."
         )
-    if task in PHONON_TASKS and int(settings.get("ncore", 0) or 0) > 1 and not {"NCORE", "NPAR"} & set(extra):
-        messages.append("NCORE is left out: VASP does not support it for phonon runs (KPAR is).")
+    if _refuses_ncore(settings, extra) and int(settings.get("ncore", 0) or 0) > 1 and not {"NCORE", "NPAR"} & set(extra):
+        messages.append(
+            "NCORE is left out: VASP does not support it for phonon runs (KPAR is)."
+            if task in PHONON_TASKS
+            else "NCORE is left out: VASP does not support it for this kind of run."
+        )
     if task == DFPT_TASK and settings.get("vdw", "None") != "None":
         messages.append(
             "VASP has no dispersion correction in DFPT phonons (IBRION=8): use 'Phonons (finite "
