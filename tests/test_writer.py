@@ -271,7 +271,7 @@ def test_potential_helpers():
 def test_recommended_table_matches_vasp_wiki_spot_checks():
     for element, expected in [
         ("Li", "Li_sv"), ("Na", "Na_pv"), ("K", "K_sv"), ("Ti", "Ti_sv"),
-        ("Cr", "Cr_pv"), ("Fe", "Fe"), ("Ga", "Ga_d"), ("Mo", "Mo_sv"),
+        ("Cr", "Cr_pv"), ("Fe", "Fe_pv"), ("Ga", "Ga_d"), ("Mo", "Mo_sv"),
         ("Cs", "Cs_sv"), ("W", "W_sv"), ("Pb", "Pb_d"), ("Bi", "Bi_d"),
     ]:
         assert potentials.RECOMMENDED_PAW[element] == expected

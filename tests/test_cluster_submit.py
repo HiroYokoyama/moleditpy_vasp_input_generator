@@ -53,7 +53,14 @@ def boxes(monkeypatch):
     seen = {"information": [], "warning": []}
     for kind in seen:
         monkeypatch.setattr(QMessageBox, kind, lambda *a, _k=kind, **k: seen[_k].append(a))
+    # These folders hold no POTCAR, which is asked about before the files are handed over.
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     return seen
+
+
+# A dropped parent would delete its dialog; held by the dialog itself, it would
+# be deleted while the dialog is being deleted, which crashes PySide6.
+_PARENTS = []
 
 
 def _dialog(mw):
@@ -64,7 +71,7 @@ def _dialog(mw):
         get_molecule=lambda: mol,
         get_selected_indices=lambda: [0],
     )
-    dlg.test_parent = mw  # a dropped parent would delete the dialog with it
+    _PARENTS.append(mw)
     return dlg
 
 

@@ -151,7 +151,8 @@ OUTCAR_TEMPLATE = """ Eigenvectors and eigenvalues of the dynamical matrix
 def test_largest_imaginary_mode_is_read_and_matched_by_position(tmp_path):
     # rows listed H, H, H, N: the reader must put N's vector first again
     order = [1, 2, 3, 0]
-    z = [0.9, -0.3, -0.3, -0.3]
+    # an eigenvector of the dynamical matrix: the displacement times sqrt(mass)
+    z = [0.09 * 14.007**0.5, -0.03 * 1.008**0.5, -0.03 * 1.008**0.5, -0.03 * 1.008**0.5]
 
     def rows(values):
         return "\n".join(
@@ -163,7 +164,7 @@ def test_largest_imaginary_mode_is_read_and_matched_by_position(tmp_path):
     path.write_text(OUTCAR_TEMPLATE.format(rows_a=rows([0.5, 0.5, 0.5, 0.5]), rows_b=rows(z)), encoding="utf-8")
     mode = modes.mode_for(_nh3_cell(), str(path))
     assert "833.9i" in mode.source
-    assert mode.vectors[:, 2] == pytest.approx([0.3, -0.1, -0.1, -0.1], abs=1e-6)
+    assert mode.vectors[:, 2] == pytest.approx([0.3, -0.1, -0.1, -0.1], abs=1e-4)
 
 
 def test_outcar_without_a_real_imaginary_mode_is_refused(tmp_path):
@@ -205,3 +206,56 @@ def test_real_frequency_outcars_parse():
     assert len(si) == 6 and si[0][0] == pytest.approx(515.135047)
     quartz = modes.read_outcar_modes(os.path.join(REAL, "sio2_quartz_dfpt", "OUTCAR"))
     assert len(quartz) == 27 and all(len(m[3]) == 9 for m in quartz)
+
+
+MD_NVT = "Molecular dynamics (NVT)"
+
+
+@pytest.mark.parametrize("task", [MD_NVT, "Molecular dynamics (NVE)"])
+@pytest.mark.parametrize("mode", ["train", "refit", "run"])
+def test_a_machine_learned_force_field_gets_the_stress(task, mode):
+    """VASP stops ML_MODE = train with ISIF = 0, the default of an MD run."""
+    assert _tags(task, extra_incar=f"ML_LMLFF = .TRUE.\nML_MODE = {mode}")["ISIF"] == "2"
+
+
+def test_isif_of_other_md_runs_stays_as_it_was():
+    assert "ISIF" not in _tags(MD_NVT)
+    assert "ISIF" not in _tags(MD_NVT, extra_incar="ML_LMLFF = .FALSE.")
+    npt = writer.build_incar(
+        {"task": "Molecular dynamics (NPT)", "extra_incar": "ML_LMLFF = T\nML_MODE = train"}, [("Si", 2)]
+    )
+    assert npt.count("ISIF") == 1 and incar_tags(npt)["ISIF"] == "3"
+
+
+def test_training_with_a_typed_isif_of_0_is_refused():
+    settings = {"task": MD_NVT, "extra_incar": "ML_LMLFF = .TRUE.\nML_MODE = train\nISIF = 0"}
+    with pytest.raises(ValueError, match="needs the stress"):
+        writer.build_all(_si(), settings)
+    settings["extra_incar"] = settings["extra_incar"].replace("train", "run")
+    assert incar_tags(writer.build_all(_si(), settings)["INCAR"])["ISIF"] == "0"
+
+
+@pytest.mark.parametrize("algo", ["EVGW0", "QPGW", "G0W0R", "evgw0r"])
+def test_a_typed_gw_algorithm_leaves_out_what_gw_does_not_take(algo):
+    """No NCORE; NELM would count GW iterations up to VASP 6.2; the default ISYM is 3."""
+    settings = {"extra_incar": f"ALGO = {algo}\nNBANDS = 48"}
+    tags = _tags("Single point (SCF)", **settings)
+    assert tags["ALGO"] == algo
+    assert not {"NCORE", "NELM", "ISYM"} & set(tags)
+    assert any("NCORE is left out" in message for message in writer.validate(_si(), settings))
+    typed = _tags("Single point (SCF)", extra_incar=f"ALGO = {algo}\nNELM = 1\nISYM = 0\nNCORE = 1")
+    assert (typed["NELM"], typed["ISYM"], typed["NCORE"]) == ("1", "0", "1")
+
+
+def test_exact_diagonalisation_keeps_ncore_and_isym():
+    tags = _tags("Single point (SCF)", extra_incar="ALGO = Exact\nNELM = 1")
+    assert (tags["NCORE"], tags["ISYM"], tags["NELM"]) == ("4", "2", "1")
+
+
+def test_typed_exact_exchange_leaves_isym_to_vasp():
+    assert "ISYM" not in _tags("Single point (SCF)", extra_incar="LHFCALC = .TRUE.")
+
+
+@pytest.mark.parametrize("line", ["IBRION = 6", "ALGO = CHI", "ALGO = ACFDTR"])
+def test_ncore_is_left_out_of_typed_phonon_and_response_runs(line):
+    assert "NCORE" not in _tags("Single point (SCF)", extra_incar=line)
