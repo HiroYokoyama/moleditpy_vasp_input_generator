@@ -50,7 +50,7 @@ python -m pytest tests/ -v
 
 Editing the shared modules themselves happens in that repository, not here —
 see its own `CLAUDE.md`. Their tests live there too, written once rather than
-four times.
+in every consumer.
 
 ## Testing
 
